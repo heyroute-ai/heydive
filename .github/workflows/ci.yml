@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-macos:
+    name: Build macOS Native App
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Verify HeyDive.app
+        run: |
+          chmod +x apps/macos/scripts/build-app.sh
+          ./apps/macos/scripts/build-app.sh --out dist/HeyDive.app
+          ./dist/HeyDive.app/Contents/MacOS/HeyDive --doctor
+      - name: Package Release Archive
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/HeyDive.app dist/HeyDive-macos-arm64.zip
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HeyDive-macos
+          path: dist/HeyDive.app
+
+  check-windows-skeleton:
+    name: Check Windows Rust Workspace
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo Check
+        run: cargo check --manifest-path apps/windows/Cargo.toml

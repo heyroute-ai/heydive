@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heyroute.ai/schemas/heydive/realtime-v1.schema.json",
+  "title": "HeyDive Realtime Desktop & Canvas Protocol v1",
+  "description": "Wire-level JSON schema for bidirectional DataChannel / WebSocket events between HeyDive clients (macOS, Windows, Linux, Remote) and realtime multimodal providers.",
+  "type": "object",
+  "required": ["type"],
+  "properties": {
+    "event_id": { "type": "string", "maxLength": 128 },
+    "type": {
+      "type": "string",
+      "enum": [
+        "session.created",
+        "input.text.append",
+        "audio_clear",
+        "computer.commands",
+        "computer.command.results",
+        "computer.input.nack",
+        "computer.safety.started",
+        "computer.safety.finished",
+        "computer.inspect.started",
+        "computer.label.updated",
+        "task.activate",
+        "task.dismiss",
+        "task.finish",
+        "memory.history.request",
+        "memory.history.page",
+        "memory.attachment.request",
+        "memory.attachment.chunk",
+        "memory.attachment.unavailable",
+        "telemetry.report",
+        "error"
+      ]
+    }
+  },
+  "$defs": {
+    "DesktopCommand": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "computer.move",
+            "computer.click",
+            "computer.drag",
+            "computer.scroll",
+            "computer.text",
+            "computer.press",
+            "computer.hotkey",
+            "computer.hold",
+            "computer.release",
+            "computer.mouse_button_hold",
+            "computer.mouse_button_release",
+            "computer.key_hold",
+            "computer.key_release",
+            "computer.sleep",
+            "computer.wait",
+            "computer.inspect",
+            "computer.launch",
+            "computer.stop",
+            "computer.hangup",
+            "computer.ink",
+            "computer.box",
+            "computer.fill",
+            "computer.line",
+            "computer.arc",
+            "computer.polyline",
+            "computer.canvas",
+            "computer.annotations.clear",
+            "computer.confirm",
+            "computer.confirm.cancel"
+          ]
+        },
+        "x": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "object" }] },
+        "y": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "type": "object" }] },
+        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+        "clicks": { "type": "integer", "minimum": 1, "maximum": 3 },
+        "modifiers": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["shift", "ctrl", "alt", "option", "cmd", "command", "meta", "super", "fn"] }
+        },
+        "text": { "type": "string", "maxLength": 8192 },
+        "tool": { "type": "string", "enum": ["pen", "pen3", "pen5", "pen7", "bg", "eraser", "text1", "label"] },
+        "color": { "type": "string" },
+        "width": { "type": "number", "minimum": 1, "maximum": 240 },
+        "points": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+              {
+                "type": "object",
+                "required": ["x", "y"],
+                "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+              }
+            ]
+          }
+        },
+        "start_degrees": { "type": "number" },
+        "end_degrees": { "type": "number" },
+        "radius": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}

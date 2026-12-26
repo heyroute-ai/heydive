@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+.build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+build/
+dist/
+*.app/
+*.dmg
+*.pkg
+
+# Rust / Windows
+target/
+Cargo.lock
+*.exe
+*.pdb
+
+# Secrets & local configs
+*.key
+*.pem
+.env
+.env.*
+config.local.json

@@ -1,0 +1,20 @@
+[package]
+name = "heydive-windows"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "HeyDive native Windows desktop co-pilot (Win32 DirectComposition click-through canvas, Windows.Graphics.Capture, SendInput courtesy engine)"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
