@@ -74,6 +74,45 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             self?.refreshPermissionBadges()
         }
         NSApp.activate(ignoringOtherApps: true)
+
+        if CommandLine.arguments.contains("--preview-canvas") || CommandLine.arguments.contains("--autoconnect") {
+            showCanvasReadyPreview(screen: screen)
+        }
+        if CommandLine.arguments.contains("--autoconnect") {
+            scheduleAutoConnect(retriesRemaining: 12)
+        }
+    }
+
+    private func showCanvasReadyPreview(screen: NSScreen) {
+        let midX = screen.frame.midX
+        let arrowFrom = CGPoint(x: midX, y: 206)
+        let arrowTo = CGPoint(x: midX, y: 156)
+        let cyan = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 0.95)
+        overlayPanel.canvas.addShape(
+            OverlayShape(kind: .line(from: arrowFrom, to: arrowTo, arrowHead: true), color: cyan, lineWidth: 3.2)
+        )
+        overlayPanel.canvas.upsertCard(
+            point: CGPoint(x: midX - 210, y: 214),
+            text: "HeyDive 全屏透明穿透画板已激活 — 鼠标可直接穿透此处点击任意底层窗口",
+            color: cyan,
+            fontSize: 16,
+            append: false
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            guard let self = self, self.overlayPanel.canvas.penStrokes.isEmpty else { return }
+            self.overlayPanel.canvas.clearAll()
+        }
+    }
+
+    private func scheduleAutoConnect(retriesRemaining: Int) {
+        guard !isConnected else { return }
+        if transport.isEngineReady {
+            onToggleConnect()
+        } else if retriesRemaining > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.scheduleAutoConnect(retriesRemaining: retriesRemaining - 1)
+            }
+        }
     }
 
     private func setupMainMenu() {

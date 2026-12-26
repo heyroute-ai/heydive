@@ -76,5 +76,5 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 xattr -cr "${OUT_APP}" 2>/dev/null || true
-codesign --force --deep --sign - "${OUT_APP}"
+codesign --force --deep --identifier "ai.heyroute.heydive" --sign - "${OUT_APP}"
 echo "[HeyDive] Built and signed ${OUT_APP}"
