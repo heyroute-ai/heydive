@@ -6,6 +6,9 @@ import HeyDiveCore
 if CommandLine.arguments.contains("--doctor") {
     HeyDiveConfigStore.runDoctorAndExit()
 }
+if CommandLine.arguments.contains("--logs") {
+    HeyDiveLogger.printRecentLogsAndExit()
+}
 
 let app = NSApplication.shared
 let delegate = HeyDiveAppDelegate()

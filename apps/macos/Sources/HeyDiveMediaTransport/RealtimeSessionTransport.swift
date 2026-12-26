@@ -5,8 +5,10 @@ import WebKit
 public enum RealtimeTransportEvent {
     case status(String)
     case iceStateChanged(String)
+    case sessionCreated(sessionId: String, heartbeatSec: Int, initialBilledSec: Int)
+    case heartbeat(sessionId: String, deltaSec: Int, totalBilledSec: Int, statusCode: Int)
     case ready
-    case disconnected
+    case disconnected(sessionId: String, totalBilledSec: Int)
     case error(String)
     case commands(updates: [[String: Any]], videoWidth: CGFloat, videoHeight: CGFloat, elapsedUs: Int64)
 }
@@ -92,11 +94,12 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
     }
 
-    public func connect(baseUrl: String, apiKey: String, enableMic: Bool, effort: String = "low", width: Int, height: Int) {
+    public func connect(baseUrl: String, apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int) {
         let cfg: [String: Any] = [
             "baseUrl": baseUrl,
             "apiKey": apiKey,
             "enableMic": enableMic,
+            "muted": muted,
             "effort": effort,
             "width": width,
             "height": height
@@ -105,6 +108,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
            let jsonStr = String(data: data, encoding: .utf8) {
             webView.evaluateJavaScript("window.heydiveConnect(\(jsonStr))", completionHandler: nil)
         }
+    }
+
+    public func setMicMuted(_ muted: Bool) {
+        webView.evaluateJavaScript("window.heydiveSetMicMuted(\(muted ? "true" : "false"))", completionHandler: nil)
     }
 
     public func disconnect(baseUrl: String, apiKey: String) {
@@ -146,10 +153,23 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             onEvent?(.status((body["text"] as? String) ?? ""))
         case "ice":
             onEvent?(.iceStateChanged((body["state"] as? String) ?? ""))
+        case "session_meta":
+            let sid = (body["sessionId"] as? String) ?? ""
+            let hb = (body["heartbeatSec"] as? NSNumber)?.intValue ?? 10
+            let initSec = (body["initialBilledSec"] as? NSNumber)?.intValue ?? 10
+            onEvent?(.sessionCreated(sessionId: sid, heartbeatSec: hb, initialBilledSec: initSec))
+        case "heartbeat":
+            let sid = (body["sessionId"] as? String) ?? ""
+            let delta = (body["deltaSec"] as? NSNumber)?.intValue ?? 0
+            let total = (body["totalBilledSec"] as? NSNumber)?.intValue ?? 0
+            let code = (body["statusCode"] as? NSNumber)?.intValue ?? 200
+            onEvent?(.heartbeat(sessionId: sid, deltaSec: delta, totalBilledSec: total, statusCode: code))
         case "ready":
             onEvent?(.ready)
         case "disconnected":
-            onEvent?(.disconnected)
+            let sid = (body["sessionId"] as? String) ?? ""
+            let total = (body["totalBilledSec"] as? NSNumber)?.intValue ?? 0
+            onEvent?(.disconnected(sessionId: sid, totalBilledSec: total))
         case "error":
             onEvent?(.error((body["message"] as? String) ?? "Connection error"))
         case "commands":
@@ -168,8 +188,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     <canvas id="c" width="1440" height="900"></canvas>
     <audio id="a" autoplay></audio>
     <script>
-    let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null, pumpTimer = null, activeSessionId = "";
-    let pumpBusy = false;
+    let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null, pumpTimer = null;
+    let activeSessionId = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false;
     const seen = new Set();
     const canvas = document.getElementById("c");
     const ctx2d = canvas.getContext("2d");
@@ -188,6 +208,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       try { window.webkit.messageHandlers.heydive.postMessage(Object.assign({ kind }, payload)); } catch {}
     }
     function evtId() { return "evt_" + safeUUID().replace(/-/g, ""); }
+
+    window.heydiveSetMicMuted = function(muted) {
+      micMuted = !!muted;
+      if (micStream) {
+        micStream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
+      }
+    };
 
     async function pumpFrameOnce() {
       if (pumpBusy) return;
@@ -209,7 +236,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       pumpBusy = false;
     }
 
-    async function waitIce(peer, ms = 2800) {
+    async function waitIce(peer, ms = 2500) {
       if (peer.iceGatheringState === "complete") return;
       await new Promise(res => {
         const t = setTimeout(res, ms);
@@ -223,7 +250,9 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       if (pumpTimer) { clearInterval(pumpTimer); pumpTimer = null; }
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
       const sid = activeSessionId;
+      let finalTotal = lastTotalBilledSec;
       activeSessionId = "";
+      lastTotalBilledSec = 0;
       try { dc && dc.close(); } catch {}
       try { pc && pc.close(); } catch {}
       if (canvasStream) canvasStream.getTracks().forEach(t => t.stop());
@@ -231,13 +260,19 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       pc = dc = canvasStream = micStream = null;
       seen.clear();
       if (sid && baseUrl) {
-        fetch(baseUrl.replace(/\\/+$/, "") + "/v1/skydive/sessions/" + sid + "/hangup", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + apiKey },
-          body: "{}"
-        }).catch(() => {});
+        try {
+          const r = await fetch(baseUrl.replace(/\\/+$/, "") + "/v1/skydive/sessions/" + sid + "/hangup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Authorization": "Bearer " + apiKey },
+            body: "{}"
+          });
+          if (r.ok) {
+            const j = await r.json();
+            if (j && typeof j.total_billed_seconds === "number") finalTotal = j.total_billed_seconds;
+          }
+        } catch {}
       }
-      post("disconnected");
+      post("disconnected", { sessionId: sid, totalBilledSec: finalTotal });
     };
 
     window.heydiveSendText = function(text) {
@@ -263,6 +298,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
 
     window.heydiveConnect = async function(cfg) {
       try {
+        micMuted = !!cfg.muted;
         canvas.width = cfg.width || 1440;
         canvas.height = cfg.height || 900;
         ctx2d.fillStyle = "#111";
@@ -285,12 +321,15 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         } catch {}
 
         if (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          post("status", { text: "准备麦克风…" });
+          post("status", { text: "准备音频…" });
           try {
             micStream = await Promise.race([
               navigator.mediaDevices.getUserMedia({ audio: true }),
               new Promise((_, rej) => setTimeout(() => rej(new Error("mic_timeout")), 2500))
             ]);
+            if (micStream) {
+              micStream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
+            }
           } catch {}
         }
 
@@ -332,8 +371,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        post("status", { text: "WebRTC 握手中…" });
-        await waitIce(pc, 2800);
+        post("status", { text: "握手中…" });
+        await waitIce(pc, 2500);
 
         const bodyStr = JSON.stringify({
           session: {
@@ -370,7 +409,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         await pc.setRemoteDescription({ type: "answer", sdp: ans });
 
         activeSessionId = (data.heyroute && data.heyroute.session_id) || resp.headers.get("x-heyroute-skydive-session-id") || "";
-        const hbSec = (data.heyroute && data.heyroute.heartbeat_interval_sec) || 15;
+        const hbSec = (data.heyroute && data.heyroute.heartbeat_interval_sec)
+          || parseInt(resp.headers.get("x-heyroute-skydive-heartbeat-sec") || "10", 10)
+          || 10;
+        const initBilledSec = (data.heyroute && data.heyroute.initial_billed_sec) || hbSec;
+        lastTotalBilledSec = initBilledSec;
+        post("session_meta", { sessionId: activeSessionId, heartbeatSec: hbSec, initialBilledSec: initBilledSec });
+
         if (activeSessionId) {
           hbTimer = setInterval(async () => {
             try {
@@ -379,12 +424,21 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
                 headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.apiKey },
                 body: "{}"
               });
+              if (r.ok) {
+                const j = await r.json();
+                const delta = (j && j.billed_delta_seconds) || 0;
+                const total = (j && j.total_billed_seconds) || lastTotalBilledSec;
+                lastTotalBilledSec = total;
+                post("heartbeat", { sessionId: activeSessionId, deltaSec: delta, totalBilledSec: total, statusCode: r.status });
+              } else {
+                post("heartbeat", { sessionId: activeSessionId, deltaSec: 0, totalBilledSec: lastTotalBilledSec, statusCode: r.status });
+              }
               if (r.status === 402 || r.status === 403) {
-                post("error", { message: "账户余额不足，会话已断开" });
+                post("error", { message: "余额不足，会话已结束" });
                 window.heydiveDisconnect(base, cfg.apiKey);
               }
             } catch {}
-          }, hbSec * 1000);
+          }, hbSec * 1000 + 250);
         }
       } catch (e) {
         post("error", { message: e.message || String(e) });

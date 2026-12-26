@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 
 public enum HeyDiveConfigStore {
-    public static let version = "0.1.0"
+    public static let version = "0.2.0"
     public static let bundleIdentifier = "ai.heyroute.heydive"
     public static let defaultEndpoint = "https://heyroute.cn"
 
@@ -148,6 +148,7 @@ public enum HeyDiveConfigStore {
             "realtime_sd_url": ep + "/v1/realtime/sd",
             "credential_configured": hasKey,
             "credential_path": activeKeyPath,
+            "log_path": HeyDiveLogger.logFileURL.path,
             "permissions": [
                 "screen_capture": CGPreflightScreenCaptureAccess(),
                 "accessibility": AXIsProcessTrusted(),
