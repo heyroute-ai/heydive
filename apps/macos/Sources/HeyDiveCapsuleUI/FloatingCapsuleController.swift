@@ -36,6 +36,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private var isConnected = false
     private var screenCaptureVerified = false
+    private var didResetStaleScreenTCC = false
+    private var didResetStaleAXTCC = false
     private var lastEscTime: TimeInterval = 0
 
     public override init() {
@@ -77,6 +79,15 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
         if CommandLine.arguments.contains("--preview-canvas") || CommandLine.arguments.contains("--autoconnect") {
             showCanvasReadyPreview(screen: screen)
+        }
+        if CommandLine.arguments.contains("--request-permissions") {
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
+            if !MacInputEngine.isAccessibilityTrusted(prompt: false) {
+                _ = MacInputEngine.isAccessibilityTrusted(prompt: true)
+            }
+            refreshPermissionBadges()
         }
         if CommandLine.arguments.contains("--autoconnect") {
             scheduleAutoConnect(retriesRemaining: 12)
@@ -319,12 +330,21 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func resetStaleTCCEntry(service: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        proc.arguments = ["reset", service, HeyDiveConfigStore.bundleIdentifier]
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
     @objc private func onGrantScreen() {
         if !CGPreflightScreenCaptureAccess() {
-            _ = CGRequestScreenCaptureAccess()
-            Task {
-                _ = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            if !didResetStaleScreenTCC {
+                didResetStaleScreenTCC = true
+                resetStaleTCCEntry(service: "ScreenCapture")
             }
+            _ = CGRequestScreenCaptureAccess()
             openSystemPrivacy("Privacy_ScreenCapture")
             statusLabel.stringValue = "请在屏幕录制中勾选 HeyDive"
         } else {
@@ -334,7 +354,12 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onGrantAX() {
-        if !MacInputEngine.isAccessibilityTrusted(prompt: true) {
+        if !MacInputEngine.isAccessibilityTrusted(prompt: false) {
+            if !didResetStaleAXTCC {
+                didResetStaleAXTCC = true
+                resetStaleTCCEntry(service: "Accessibility")
+            }
+            _ = MacInputEngine.isAccessibilityTrusted(prompt: true)
             openSystemPrivacy("Privacy_Accessibility")
             statusLabel.stringValue = "请在辅助功能中勾选 HeyDive"
         } else {
