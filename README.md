@@ -74,5 +74,5 @@ Detailed engineering blueprints for contributors and platform authors live in [`
 
 ## License & Trademarks
 
-- **Source Code**: Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE). Commercial OEM / white-label licensing is available from HeyRoute AI.
+- **Dual-Licensed Open Source (`AGPL-3.0` + Commercial)**: Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE). For closed-source embedding or commercial OEM white-labeling, see [`COMMERCIAL-LICENSE.md`](./COMMERCIAL-LICENSE.md).
 - **Brand & Trademarks**: The **HeyDive** and **HeyRoute** names, logos, and bundle identifiers are governed by [`TRADEMARK.md`](./TRADEMARK.md).

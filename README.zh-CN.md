@@ -50,5 +50,5 @@ open /Applications/HeyDive.app
 
 ## 开源协议与商标声明
 
-- **源代码协议**：采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源；商业闭源集成或 OEM 白标授权请联系 HeyRoute AI。
+- **开源与商业双协议（`AGPL-3.0` + Commercial）**：源代码采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源；如需闭源商业内嵌或企业 OEM 白标授权，请参阅 [`COMMERCIAL-LICENSE.md`](./COMMERCIAL-LICENSE.md)。
 - **品牌与商标**：**HeyDive** 与 **HeyRoute** 名称、图标及官方应用标识符受 [`TRADEMARK.md`](./TRADEMARK.md) 保护。
