@@ -396,10 +396,15 @@ public final class MacInputEngine {
 
         guard allowInput else { return true }
 
+        // Fail loudly when Accessibility permission is missing instead of reporting fake success.
+        if ctype != "computer.launch" && !Self.isAccessibilityTrusted(prompt: false) {
+            return false
+        }
+
         waitOutHumanQuietPeriodIfNeeded()
 
-        // Guard keyboard/text injection into high-risk apps (password managers & terminals) when safety guard is enabled
-        if ["computer.text", "computer.press", "computer.hotkey", "computer.key", "computer.key_hold"].contains(ctype),
+        // Guard keyboard/text/click injection into high-risk apps (password managers & terminals) when safety guard is enabled
+        if ["computer.text", "computer.press", "computer.hotkey", "computer.key", "computer.key_hold", "computer.click"].contains(ctype),
            let blockedApp = isFrontmostHighRiskBlocked() {
             onSafetyBlocked?(blockedApp)
             return false

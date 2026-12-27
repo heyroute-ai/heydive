@@ -41,20 +41,51 @@ jobs:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     steps:
       - uses: actions/checkout@v4
+      - name: Verify macOS Runner Architecture
+        run: |
+          ARCH="$(uname -m)"
+          echo "Runner arch: ${ARCH}"
+          test "${ARCH}" = "arm64"
       - name: Build & Verify HeyDive.app
         run: |
           chmod +x apps/macos/scripts/build-app.sh
           ./apps/macos/scripts/build-app.sh --out dist/HeyDive.app
-          ./dist/HeyDive.app/Contents/MacOS/HeyDive --doctor
-      - name: Package Release Archive
+          DOCTOR_JSON="$(./dist/HeyDive.app/Contents/MacOS/HeyDive --doctor)"
+          echo "${DOCTOR_JSON}"
+          DOCTOR_JSON="${DOCTOR_JSON}" REF_NAME="${GITHUB_REF}" python3 - <<'PY'
+          import json, os, re
+          data = json.loads(os.environ["DOCTOR_JSON"])
+          assert data.get("ok") is True, f"doctor ok != True: {data}"
+          with open("apps/macos/Sources/HeyDiveCore/ConfigStore.swift", "r", encoding="utf-8") as f:
+              m = re.search(r'public static let version = "([^"]+)"', f.read())
+          assert m, "version not found in ConfigStore.swift"
+          cfg_ver = m.group(1)
+          assert data.get("version") == cfg_ver, f"doctor version {data.get('version')} != ConfigStore {cfg_ver}"
+          ref = os.environ.get("REF_NAME", "")
+          if ref.startswith("refs/tags/v"):
+              tag_ver = ref[len("refs/tags/v"):]
+              assert cfg_ver == tag_ver, f"tag version {tag_ver} != macOS version {cfg_ver}"
+          print(f"Verified macOS version: {cfg_ver}")
+          PY
+      - name: Package Release Archive & Checksum
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           ditto -c -k --sequesterRsrc --keepParent dist/HeyDive.app dist/HeyDive-macos-arm64.zip
+          (cd dist && shasum -a 256 HeyDive-macos-arm64.zip | tr -d '\r' > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: HeyDive-macos
           path: dist/HeyDive.app
+      - name: Upload macOS Release Checksum Artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: HeyDive-macos-release
+          path: |
+            dist/HeyDive-macos-arm64.zip
+            dist/SHA256SUMS.txt
       - name: Upload macOS Release Asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -69,6 +100,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Tag Matches Cargo.toml Version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $CargoToml = Get-Content -Path "apps/windows/Cargo.toml" -Raw
+          if ($CargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "version not found in apps/windows/Cargo.toml"
+          }
+          $CargoVer = $Matches[1]
+          $TagVer = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          if ($CargoVer -ne $TagVer) {
+            throw "tag version $TagVer != Windows Cargo.toml version $CargoVer"
+          }
+          Write-Host "Verified Windows version: $CargoVer"
       - name: Run Unit Tests
         run: cargo test --manifest-path apps/windows/Cargo.toml
       - name: Build Release & Verify --doctor
@@ -86,6 +131,32 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/HeyDive-windows-x86_64.zip
-            dist/SHA256SUMS.txt
+          files: dist/HeyDive-windows-x86_64.zip
+
+  publish-checksums:
+    name: Publish Combined SHA256SUMS.txt
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS Checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: HeyDive-macos-release
+          path: artifacts/macos
+      - name: Download Windows Checksum
+        uses: actions/download-artifact@v4
+        with:
+          name: HeyDive-windows-x86_64
+          path: artifacts/windows
+      - name: Merge SHA256SUMS.txt (LF)
+        run: |
+          mkdir -p release
+          cat artifacts/macos/SHA256SUMS.txt artifacts/windows/SHA256SUMS.txt | tr -d '\r' | LC_ALL=C sort -k2 -u > release/SHA256SUMS.txt
+          cat release/SHA256SUMS.txt
+          grep -q '  HeyDive-macos-arm64.zip$' release/SHA256SUMS.txt
+          grep -q '  HeyDive-windows-x86_64.zip$' release/SHA256SUMS.txt
+      - name: Upload Release SHA256SUMS.txt
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/SHA256SUMS.txt

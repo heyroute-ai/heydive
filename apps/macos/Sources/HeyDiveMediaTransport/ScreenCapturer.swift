@@ -13,6 +13,7 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
     private var latestJPEG: Data = Data()
     public private(set) var captureWidth: Int = 1440
     public private(set) var captureHeight: Int = 900
+    public var onStreamStopped: ((Error) -> Void)?
     private let queue = DispatchQueue(label: "ai.heyroute.heydive.scstream", qos: .userInteractive)
 
     public override init() {
@@ -63,6 +64,13 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
             stream = nil
             try? await s.stopCapture()
         }
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        if self.stream === stream {
+            self.stream = nil
+        }
+        onStreamStopped?(error)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {

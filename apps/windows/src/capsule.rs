@@ -66,11 +66,12 @@ mod win32_capsule {
         SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
         GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-        MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY, WM_COMMAND,
-        WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
+        MF_UNCHECKED, MSG, PBT_APMSUSPEND, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
+        WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION,
+        WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER,
         WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         WS_VISIBLE,
     };
@@ -868,7 +869,7 @@ mod win32_capsule {
                         self.emergency_stop("menu_stop");
                     }
                     MENU_QUIT => {
-                        self.emergency_stop("quit");
+                        self.stop_and_wait_for_hangup("quit");
                         PostQuitMessage(0);
                     }
                     _ => {}
@@ -963,6 +964,37 @@ mod win32_capsule {
             self.is_connected = false;
             self.session_start = None;
             self.active_session_id.clear();
+            self.last_total_billed_sec = 0;
+            self.render();
+        }
+
+        fn stop_and_wait_for_hangup(&mut self, reason: &str) {
+            let elapsed = self
+                .session_start
+                .map(|s| s.elapsed().as_secs())
+                .unwrap_or(0);
+            let had_session = self.session.is_some();
+            if had_session || self.is_connected || self.is_connecting {
+                logger::info(
+                    "session.stopping_sync",
+                    &[
+                        ("reason", reason),
+                        ("session_id", &self.active_session_id),
+                        ("elapsed_sec", &elapsed.to_string()),
+                        ("last_total_billed_sec", &self.last_total_billed_sec.to_string()),
+                    ],
+                );
+            }
+            self.input_engine.release_all();
+            self.overlay.clear_immediately();
+            if let Some(sess) = self.session.take() {
+                sess.disconnect_and_wait(Duration::from_millis(2500));
+            }
+            self.is_connecting = false;
+            self.is_connected = false;
+            self.session_start = None;
+            self.active_session_id.clear();
+            self.last_total_billed_sec = 0;
             self.render();
         }
 
@@ -993,14 +1025,14 @@ mod win32_capsule {
                         // Do NOT mark connected or start timer until DataChannel and session.created are truly ready.
                         self.connecting_label = "通道握手…".to_string();
                         self.render();
-                    } else if matches!(state.as_str(), "failed" | "disconnected" | "closed")
+                    } else if state == "disconnected" && (self.is_connected || self.is_connecting) {
+                        self.show_toast("网络波动…", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 6000);
+                    } else if matches!(state.as_str(), "failed" | "closed")
                         && (self.is_connected || self.is_connecting)
                     {
                         self.show_toast("连接断开", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2000);
                         let reason = if state == "failed" {
                             "ice_failed"
-                        } else if state == "disconnected" {
-                            "ice_disconnected"
                         } else {
                             "ice_closed"
                         };
@@ -1012,7 +1044,9 @@ mod win32_capsule {
                         "session.pc_state",
                         &[("session_id", &self.active_session_id), ("state", &state)],
                     );
-                    if matches!(state.as_str(), "failed" | "disconnected" | "closed")
+                    if state == "disconnected" && (self.is_connected || self.is_connecting) {
+                        self.show_toast("网络波动…", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 6000);
+                    } else if matches!(state.as_str(), "failed" | "closed")
                         && (self.is_connected || self.is_connecting)
                     {
                         self.show_toast("连接断开", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2000);
@@ -1065,8 +1099,10 @@ mod win32_capsule {
                             "会话已断开"
                         } else if status_code == 401 {
                             "密钥无效"
-                        } else {
+                        } else if status_code == 402 {
                             "余额不足"
+                        } else {
+                            "会话已结束"
                         };
                         self.show_toast(label, OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2200);
                         self.emergency_stop(&format!("heartbeat_{}", status_code));
@@ -1103,6 +1139,15 @@ mod win32_capsule {
                     self.input_engine.release_all();
                     self.render();
                 }
+                TransportEvent::Notice(msg) => {
+                    logger::warn(
+                        "session.notice",
+                        &[("session_id", &self.active_session_id), ("message", &msg)],
+                    );
+                    if !msg.is_empty() {
+                        self.show_toast(&msg, OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 2600);
+                    }
+                }
                 TransportEvent::Error(msg) => {
                     logger::error(
                         "session.error",
@@ -1110,17 +1155,31 @@ mod win32_capsule {
                     );
                     let short = if msg.contains("401") {
                         "密钥无效"
-                    } else if msg.contains("402") || msg.contains("余额") {
+                    } else if msg.contains("402")
+                        || msg.contains("insufficient_user_quota")
+                        || msg.contains("余额")
+                    {
                         "余额不足"
+                    } else if msg.contains("403") {
+                        "无权访问"
                     } else if msg.contains("404") {
                         "会话已断开"
                     } else if msg.contains("分组") {
                         "分组不支持"
                     } else if msg.contains("超时") {
                         "握手超时"
+                    } else if msg.contains("心跳") {
+                        "心跳中断"
                     } else {
                         "连接异常"
                     };
+                    self.input_engine.release_all();
+                    self.overlay.clear_immediately();
+                    self.active_session_id.clear();
+                    self.last_total_billed_sec = 0;
+                    self.is_connecting = false;
+                    self.is_connected = false;
+                    self.session_start = None;
                     self.show_toast(short, OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2600);
                 }
                 TransportEvent::AudioClear => {}
@@ -1861,8 +1920,29 @@ mod win32_capsule {
                     }
                     return LRESULT(0);
                 }
+                WM_CLOSE => {
+                    st.stop_and_wait_for_hangup("wm_close");
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                WM_QUERYENDSESSION => {
+                    return LRESULT(1);
+                }
+                WM_ENDSESSION => {
+                    if wparam.0 != 0 {
+                        st.stop_and_wait_for_hangup("wm_endsession");
+                    }
+                    return LRESULT(0);
+                }
+                WM_POWERBROADCAST => {
+                    if wparam.0 == PBT_APMSUSPEND as usize {
+                        st.stop_and_wait_for_hangup("system_suspend");
+                    }
+                    return LRESULT(1);
+                }
                 WM_DESTROY => {
                     let _ = KillTimer(hwnd, RENDER_TIMER_ID);
+                    st.stop_and_wait_for_hangup("wm_destroy");
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(ptr));
                     PostQuitMessage(0);

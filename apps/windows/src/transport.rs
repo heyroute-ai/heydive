@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -27,8 +27,14 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
+
+const MAX_DC_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_USER_TEXT_BYTES: usize = 8 * 1024;
+const ICE_DISCONNECT_GRACE_SECS: u64 = 6;
+const HEARTBEAT_CONSECUTIVE_FAIL_LIMIT: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBootstrapRequest {
@@ -61,6 +67,7 @@ pub enum TransportEvent {
         session_id: String,
         total_billed_sec: u64,
     },
+    Notice(String),
     Error(String),
     Commands {
         updates: Vec<Value>,
@@ -83,6 +90,7 @@ pub struct ConnectParams {
 #[derive(Clone)]
 pub struct RealtimeSessionHandle {
     cmd_tx: mpsc::UnboundedSender<SessionControl>,
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 enum SessionControl {
@@ -92,6 +100,24 @@ enum SessionControl {
         held_modifiers: Vec<String>,
     },
     Disconnect,
+}
+
+struct DoneSignalGuard(Arc<(Mutex<bool>, Condvar)>);
+impl Drop for DoneSignalGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+enum AbortSignal {
+    Immediate(&'static str),
+    IceDisconnected,
+    IceRecovered,
+    PcDisconnected,
+    PcRecovered,
 }
 
 impl RealtimeSessionHandle {
@@ -109,6 +135,13 @@ impl RealtimeSessionHandle {
     pub fn disconnect(&self) {
         let _ = self.cmd_tx.send(SessionControl::Disconnect);
     }
+
+    pub fn disconnect_and_wait(&self, timeout: Duration) {
+        let _ = self.cmd_tx.send(SessionControl::Disconnect);
+        let (lock, cvar) = &*self.done;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+    }
 }
 
 fn event_id() -> String {
@@ -117,6 +150,55 @@ fn event_id() -> String {
 
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 502 | 503 | 504)
+}
+
+fn is_quota_error_text(raw: &str) -> bool {
+    let s = raw.to_ascii_lowercase();
+    s.contains("insufficient_user_quota")
+        || s.contains("insufficient_quota")
+        || s.contains("quota")
+        || raw.contains("余额")
+}
+
+fn check_cancelled(cmd_rx: &mut mpsc::UnboundedReceiver<SessionControl>) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(SessionControl::Disconnect) => return true,
+            Ok(_) => continue,
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
+            Err(mpsc::error::TryRecvError::Empty) => return false,
+        }
+    }
+}
+
+async fn send_hangup(
+    http: &reqwest::Client,
+    active_base: &str,
+    session_id: &str,
+    api_key: &str,
+    fallback_total: u64,
+) -> u64 {
+    if session_id.is_empty() || active_base.is_empty() {
+        return fallback_total;
+    }
+    let hangup_url = format!("{}/v1/skydive/sessions/{}/hangup", active_base, session_id);
+    if let Ok(r) = http
+        .post(&hangup_url)
+        .timeout(Duration::from_millis(2200))
+        .header("Authorization", format!("Bearer {}", api_key))
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            if let Ok(j) = r.json::<Value>().await {
+                if let Some(total) = j.get("total_billed_seconds").and_then(|v| v.as_u64()) {
+                    return total;
+                }
+            }
+        }
+    }
+    fallback_total
 }
 
 fn parse_ice_servers(val: &Value) -> Vec<RTCIceServer> {
@@ -240,10 +322,13 @@ pub fn start_session(
     event_cb: Arc<dyn Fn(TransportEvent) + Send + Sync>,
 ) -> RealtimeSessionHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_task = Arc::clone(&done);
     rt.spawn(async move {
+        let _guard = DoneSignalGuard(done_task);
         run_session(params, cmd_rx, event_cb).await;
     });
-    RealtimeSessionHandle { cmd_tx }
+    RealtimeSessionHandle { cmd_tx, done }
 }
 
 async fn run_session(
@@ -282,8 +367,16 @@ async fn run_session(
         .unwrap_or_else(|| config::DEFAULT_ENDPOINT.to_string());
     let mut ice_servers: Vec<RTCIceServer> = Vec::new();
     let mut hinted_hb_sec: u64 = 10;
+    let mut ice_discovered = false;
 
     for cand in &candidates {
+        if check_cancelled(&mut cmd_rx) {
+            emit(TransportEvent::Disconnected {
+                session_id: String::new(),
+                total_billed_sec: 0,
+            });
+            return;
+        }
         let ice_url = format!("{}/v1/skydive/ice-servers", cand.trim_end_matches('/'));
         let req = http
             .get(&ice_url)
@@ -309,6 +402,20 @@ async fn run_session(
                     });
                     return;
                 }
+                if code == 403 {
+                    let body_txt = resp.text().await.unwrap_or_default();
+                    let msg = if is_quota_error_text(&body_txt) {
+                        "账户余额不足 (403 insufficient_user_quota)"
+                    } else {
+                        "权限被拒 (403)"
+                    };
+                    emit(TransportEvent::Error(msg.to_string()));
+                    emit(TransportEvent::Disconnected {
+                        session_id: String::new(),
+                        total_billed_sec: 0,
+                    });
+                    return;
+                }
                 if is_retryable_status(code) {
                     logger::warn(
                         "signaling.ice_failover",
@@ -316,8 +423,18 @@ async fn run_session(
                     );
                     continue;
                 }
-                chosen_base = cand.trim_end_matches('/').to_string();
+                if code == 404 {
+                    chosen_base = cand.trim_end_matches('/').to_string();
+                    ice_discovered = true;
+                    logger::info(
+                        "signaling.ice_endpoint_missing_fallback",
+                        &[("endpoint", &chosen_base)],
+                    );
+                    break;
+                }
                 if resp.status().is_success() {
+                    chosen_base = cand.trim_end_matches('/').to_string();
+                    ice_discovered = true;
                     if let Ok(json_val) = resp.json::<Value>().await {
                         if json_val.get("skydive_available").and_then(|v| v.as_bool()) == Some(false)
                         {
@@ -340,16 +457,21 @@ async fn run_session(
                             }
                         }
                     }
+                    logger::info(
+                        "signaling.ice_selected",
+                        &[
+                            ("endpoint", &chosen_base),
+                            ("ice_server_count", &ice_servers.len().to_string()),
+                            ("heartbeat_sec", &hinted_hb_sec.to_string()),
+                        ],
+                    );
+                    break;
                 }
-                logger::info(
-                    "signaling.ice_selected",
-                    &[
-                        ("endpoint", &chosen_base),
-                        ("ice_server_count", &ice_servers.len().to_string()),
-                        ("heartbeat_sec", &hinted_hb_sec.to_string()),
-                    ],
+                logger::warn(
+                    "signaling.ice_unexpected_status",
+                    &[("endpoint", cand), ("status", &code.to_string())],
                 );
-                break;
+                continue;
             }
             Err(e) => {
                 logger::warn(
@@ -359,6 +481,23 @@ async fn run_session(
                 continue;
             }
         }
+    }
+
+    if !ice_discovered {
+        emit(TransportEvent::Error("所有信令线路均不可达".to_string()));
+        emit(TransportEvent::Disconnected {
+            session_id: String::new(),
+            total_billed_sec: 0,
+        });
+        return;
+    }
+
+    if check_cancelled(&mut cmd_rx) {
+        emit(TransportEvent::Disconnected {
+            session_id: String::new(),
+            total_billed_sec: 0,
+        });
+        return;
     }
 
     // 2. Build pure-Rust WebRTC PeerConnection
@@ -440,7 +579,7 @@ async fn run_session(
         return;
     }
 
-    // Add outbound H.264 video track second (m=video)
+    // Add outbound H.264 video track second (m=video) with standard NACK/PLI RTCP feedback
     let video_track = Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
@@ -448,7 +587,16 @@ async fn run_session(
             channels: 0,
             sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
                 .to_owned(),
-            rtcp_feedback: vec![],
+            rtcp_feedback: vec![
+                RTCPFeedback {
+                    typ: "nack".to_owned(),
+                    parameter: "".to_owned(),
+                },
+                RTCPFeedback {
+                    typ: "nack".to_owned(),
+                    parameter: "pli".to_owned(),
+                },
+            ],
         },
         "screen".to_owned(),
         "heydive".to_owned(),
@@ -467,9 +615,13 @@ async fn run_session(
     }
 
     // Start WASAPI audio pipeline (mic -> audio_track, remote Opus -> speaker)
+    let emit_audio_notice = Arc::clone(&emit);
     let audio_pipeline = Arc::new(AudioPipeline::start(
         Arc::clone(&audio_track),
         Arc::clone(&params.mic_muted),
+        Arc::new(move |msg| {
+            emit_audio_notice(TransportEvent::Notice(msg));
+        }),
     ));
 
     // Handle remote audio tracks
@@ -491,7 +643,7 @@ async fn run_session(
         })
     }));
 
-    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<&'static str>();
+    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<AbortSignal>();
     let ready_seen = Arc::new(AtomicBool::new(false));
     let dc_open_seen = Arc::new(AtomicBool::new(false));
 
@@ -510,13 +662,20 @@ async fn run_session(
             _ => "unknown",
         };
         emit_ice(TransportEvent::IceStateChanged(label.to_string()));
-        if matches!(
-            state,
-            RTCIceConnectionState::Failed
-                | RTCIceConnectionState::Disconnected
-                | RTCIceConnectionState::Closed
-        ) {
-            let _ = abort_ice.send(label);
+        match state {
+            RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                let _ = abort_ice.send(AbortSignal::IceRecovered);
+            }
+            RTCIceConnectionState::Disconnected => {
+                let _ = abort_ice.send(AbortSignal::IceDisconnected);
+            }
+            RTCIceConnectionState::Failed => {
+                let _ = abort_ice.send(AbortSignal::Immediate("ice_failed"));
+            }
+            RTCIceConnectionState::Closed => {
+                let _ = abort_ice.send(AbortSignal::Immediate("ice_closed"));
+            }
+            _ => {}
         }
         Box::pin(async {})
     }));
@@ -535,13 +694,20 @@ async fn run_session(
             _ => "unknown",
         };
         emit_pc(TransportEvent::PeerStateChanged(label.to_string()));
-        if matches!(
-            state,
-            RTCPeerConnectionState::Failed
-                | RTCPeerConnectionState::Disconnected
-                | RTCPeerConnectionState::Closed
-        ) {
-            let _ = abort_pc.send(label);
+        match state {
+            RTCPeerConnectionState::Connected => {
+                let _ = abort_pc.send(AbortSignal::PcRecovered);
+            }
+            RTCPeerConnectionState::Disconnected => {
+                let _ = abort_pc.send(AbortSignal::PcDisconnected);
+            }
+            RTCPeerConnectionState::Failed => {
+                let _ = abort_pc.send(AbortSignal::Immediate("pc_failed"));
+            }
+            RTCPeerConnectionState::Closed => {
+                let _ = abort_pc.send(AbortSignal::Immediate("pc_closed"));
+            }
+            _ => {}
         }
         Box::pin(async {})
     }));
@@ -559,11 +725,14 @@ async fn run_session(
                 _ => "unknown",
             };
             logger::info("session.dtls_state", &[("state", label)]);
-            if matches!(
-                state,
-                RTCDtlsTransportState::Failed | RTCDtlsTransportState::Closed
-            ) {
-                let _ = abort_dtls.send("dtls_failed");
+            match state {
+                RTCDtlsTransportState::Failed => {
+                    let _ = abort_dtls.send(AbortSignal::Immediate("dtls_failed"));
+                }
+                RTCDtlsTransportState::Closed => {
+                    let _ = abort_dtls.send(AbortSignal::Immediate("dtls_closed"));
+                }
+                _ => {}
             }
             Box::pin(async {})
         },
@@ -647,7 +816,7 @@ async fn run_session(
                 let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match ev_type {
                     "session.created" => {
-                        ready_flag.store(true, Ordering::Relaxed);
+                        ready_flag.store(true, Ordering::Release);
                         emit_dc(TransportEvent::Ready);
                     }
                     "audio_clear" => {
@@ -704,7 +873,7 @@ async fn run_session(
         Ok(o) => o,
         Err(e) => {
             emit(TransportEvent::Error(format!("SDP Offer 生成失败: {}", e)));
-            capture_pipeline.stop();
+            capture_pipeline.stop_async().await;
             audio_pipeline.stop();
             let _ = pc.close().await;
             emit(TransportEvent::Disconnected {
@@ -717,7 +886,7 @@ async fn run_session(
     let mut gather_complete = pc.gathering_complete_promise().await;
     if let Err(e) = pc.set_local_description(offer).await {
         emit(TransportEvent::Error(format!("设置 LocalDescription 失败: {}", e)));
-        capture_pipeline.stop();
+        capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
         emit(TransportEvent::Disconnected {
@@ -728,11 +897,22 @@ async fn run_session(
     }
     let _ = tokio::time::timeout(Duration::from_millis(2500), gather_complete.recv()).await;
 
+    if check_cancelled(&mut cmd_rx) {
+        capture_pipeline.stop_async().await;
+        audio_pipeline.stop();
+        let _ = pc.close().await;
+        emit(TransportEvent::Disconnected {
+            session_id: String::new(),
+            total_billed_sec: 0,
+        });
+        return;
+    }
+
     let local_sdp = match pc.local_description().await {
         Some(d) => d.sdp,
         None => {
             emit(TransportEvent::Error("缺少 LocalDescription SDP".to_string()));
-            capture_pipeline.stop();
+            capture_pipeline.stop_async().await;
             audio_pipeline.stop();
             let _ = pc.close().await;
             emit(TransportEvent::Disconnected {
@@ -789,6 +969,17 @@ async fn run_session(
     let mut last_err = String::from("所有信令线路均不可达");
 
     for cand in &sig_order {
+        if check_cancelled(&mut cmd_rx) {
+            capture_pipeline.stop_async().await;
+            audio_pipeline.stop();
+            let _ = pc.close().await;
+            emit(TransportEvent::Disconnected {
+                session_id: String::new(),
+                total_billed_sec: 0,
+            });
+            return;
+        }
+
         let primary_url = format!("{}/v1/skydive/sessions", cand);
         let fallback_url = format!("{}/v1/realtime/sd", cand);
 
@@ -834,6 +1025,14 @@ async fn run_session(
                     last_err = "账户余额不足 (402)".to_string();
                     break;
                 }
+                if code == 403 {
+                    last_err = if is_quota_error_text(&txt) {
+                        "账户余额不足 (403 insufficient_user_quota)".to_string()
+                    } else {
+                        "权限被拒 (403)".to_string()
+                    };
+                    break;
+                }
                 if is_retryable_status(code) {
                     last_err = format!("网关错误 HTTP {}", code);
                     logger::warn(
@@ -849,27 +1048,43 @@ async fn run_session(
                 }
 
                 let Ok(data) = serde_json::from_str::<Value>(&txt) else {
+                    if check_cancelled(&mut cmd_rx) && !hdr_sid.is_empty() {
+                        let total =
+                            send_hangup(&http, cand, &hdr_sid, &params.api_key, hinted_hb_sec).await;
+                        capture_pipeline.stop_async().await;
+                        audio_pipeline.stop();
+                        let _ = pc.close().await;
+                        emit(TransportEvent::Disconnected {
+                            session_id: hdr_sid,
+                            total_billed_sec: total,
+                        });
+                        return;
+                    }
                     last_err = "信令响应 JSON 解析失败".to_string();
                     break;
                 };
-                let Some(sdp) = data
-                    .get("transport")
-                    .and_then(|t| t.get("sdp"))
-                    .and_then(|s| s.as_str())
-                else {
-                    last_err = "响应缺少 transport.sdp".to_string();
-                    break;
-                };
-
-                active_base = cand.clone();
-                answer_sdp = sdp.to_string();
-                session_id = data
+                let parsed_sid = data
                     .get("heyroute")
                     .and_then(|h| h.get("session_id"))
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(hdr_sid);
+                let Some(sdp) = data
+                    .get("transport")
+                    .and_then(|t| t.get("sdp"))
+                    .and_then(|s| s.as_str())
+                else {
+                    if !parsed_sid.is_empty() {
+                        let _ = send_hangup(&http, cand, &parsed_sid, &params.api_key, 0).await;
+                    }
+                    last_err = "响应缺少 transport.sdp".to_string();
+                    break;
+                };
+
+                active_base = cand.clone();
+                answer_sdp = sdp.to_string();
+                session_id = parsed_sid;
                 heartbeat_sec = data
                     .get("heyroute")
                     .and_then(|h| h.get("heartbeat_interval_sec"))
@@ -897,7 +1112,7 @@ async fn run_session(
 
     if answer_sdp.is_empty() {
         emit(TransportEvent::Error(last_err));
-        capture_pipeline.stop();
+        capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
         emit(TransportEvent::Disconnected {
@@ -907,30 +1122,69 @@ async fn run_session(
         return;
     }
 
+    if check_cancelled(&mut cmd_rx) {
+        capture_pipeline.stop_async().await;
+        audio_pipeline.stop();
+        let _ = pc.close().await;
+        let settled =
+            send_hangup(&http, &active_base, &session_id, &params.api_key, initial_billed_sec)
+                .await;
+        emit(TransportEvent::Disconnected {
+            session_id,
+            total_billed_sec: settled,
+        });
+        return;
+    }
+
     logger::info("sdp.answer", &[("summary", &summarize_sdp(&answer_sdp))]);
     let answer = match RTCSessionDescription::answer(answer_sdp) {
         Ok(a) => a,
         Err(e) => {
             emit(TransportEvent::Error(format!("SDP Answer 解析失败: {}", e)));
-            capture_pipeline.stop();
+            capture_pipeline.stop_async().await;
             audio_pipeline.stop();
             let _ = pc.close().await;
+            let settled = send_hangup(
+                &http,
+                &active_base,
+                &session_id,
+                &params.api_key,
+                initial_billed_sec,
+            )
+            .await;
             emit(TransportEvent::Disconnected {
-                session_id: String::new(),
-                total_billed_sec: 0,
+                session_id,
+                total_billed_sec: settled,
             });
             return;
         }
     };
 
-    if let Err(e) = pc.set_remote_description(answer).await {
-        emit(TransportEvent::Error(format!("设置 RemoteDescription 失败: {}", e)));
-        capture_pipeline.stop();
+    if check_cancelled(&mut cmd_rx) {
+        capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
+        let settled =
+            send_hangup(&http, &active_base, &session_id, &params.api_key, initial_billed_sec)
+                .await;
         emit(TransportEvent::Disconnected {
-            session_id: String::new(),
-            total_billed_sec: 0,
+            session_id,
+            total_billed_sec: settled,
+        });
+        return;
+    }
+
+    if let Err(e) = pc.set_remote_description(answer).await {
+        emit(TransportEvent::Error(format!("设置 RemoteDescription 失败: {}", e)));
+        capture_pipeline.stop_async().await;
+        audio_pipeline.stop();
+        let _ = pc.close().await;
+        let settled =
+            send_hangup(&http, &active_base, &session_id, &params.api_key, initial_billed_sec)
+                .await;
+        emit(TransportEvent::Disconnected {
+            session_id,
+            total_billed_sec: settled,
         });
         return;
     }
@@ -941,9 +1195,13 @@ async fn run_session(
         initial_billed_sec,
     });
 
-    // Main session control + 10s pulse heartbeat loop + handshake timeout watchdog
+    // Main session control + 10s pulse heartbeat loop + handshake timeout watchdog + 6s disconnect grace
     let mut total_billed_sec = initial_billed_sec;
     let mut skip_hangup = false;
+    let mut hb_fail_count: u32 = 0;
+    let mut ice_disc = false;
+    let mut pc_disc = false;
+    let mut disconnect_deadline: Option<tokio::time::Instant> = None;
     let mut hb_interval =
         tokio::time::interval(Duration::from_millis(heartbeat_sec * 1000 + 250));
     hb_interval.tick().await; // consume immediate first tick
@@ -951,19 +1209,42 @@ async fn run_session(
     tokio::pin!(ready_timeout);
 
     loop {
-        let ready_done = ready_seen.load(Ordering::Relaxed);
+        let ready_done = ready_seen.load(Ordering::Acquire);
+        let deadline_opt = disconnect_deadline;
         tokio::select! {
             ctrl = cmd_rx.recv() => {
                 match ctrl {
                     Some(SessionControl::SendText(text)) => {
+                        if text.len() > MAX_USER_TEXT_BYTES {
+                            logger::warn(
+                                "datachannel.text_too_large",
+                                &[("bytes", &text.len().to_string())],
+                            );
+                            emit(TransportEvent::Notice("文本超限".to_string()));
+                            continue;
+                        }
                         let payload = json!({
                             "event_id": event_id(),
                             "type": "input.text.append",
                             "text": text,
                             "source": "typed",
                             "submission_id": Uuid::new_v4().to_string()
-                        });
-                        let _ = dc.send_text(payload.to_string()).await;
+                        })
+                        .to_string();
+                        if payload.len() > MAX_DC_MESSAGE_BYTES {
+                            logger::warn(
+                                "datachannel.payload_too_large",
+                                &[("op", "text"), ("bytes", &payload.len().to_string())],
+                            );
+                            emit(TransportEvent::Notice("消息过长".to_string()));
+                            continue;
+                        }
+                        if let Err(e) = dc.send_text(payload).await {
+                            logger::warn(
+                                "datachannel.send_failed",
+                                &[("op", "text"), ("error", &e.to_string())],
+                            );
+                        }
                     }
                     Some(SessionControl::AckCommands { results, held_modifiers }) => {
                         let payload = json!({
@@ -971,19 +1252,91 @@ async fn run_session(
                             "type": "computer.command.results",
                             "results": results,
                             "held_modifiers": held_modifiers
-                        });
-                        let _ = dc.send_text(payload.to_string()).await;
+                        })
+                        .to_string();
+                        if payload.len() > MAX_DC_MESSAGE_BYTES {
+                            logger::warn(
+                                "datachannel.payload_too_large",
+                                &[("op", "ack"), ("bytes", &payload.len().to_string())],
+                            );
+                            continue;
+                        }
+                        if let Err(e) = dc.send_text(payload).await {
+                            logger::warn(
+                                "datachannel.send_failed",
+                                &[("op", "ack"), ("error", &e.to_string())],
+                            );
+                        }
                     }
                     Some(SessionControl::Disconnect) | None => {
                         break;
                     }
                 }
             }
-            Some(reason) = abort_rx.recv() => {
-                logger::warn("session.transport_abort", &[("session_id", &session_id), ("reason", reason)]);
+            Some(sig) = abort_rx.recv() => {
+                match sig {
+                    AbortSignal::Immediate(reason) => {
+                        logger::warn("session.transport_abort", &[("session_id", &session_id), ("reason", reason)]);
+                        break;
+                    }
+                    AbortSignal::IceDisconnected => {
+                        ice_disc = true;
+                        if disconnect_deadline.is_none() {
+                            disconnect_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(ICE_DISCONNECT_GRACE_SECS),
+                            );
+                            logger::warn("session.ice_disconnect_grace_started", &[("session_id", &session_id)]);
+                            emit(TransportEvent::Notice("网络波动…".to_string()));
+                        }
+                    }
+                    AbortSignal::PcDisconnected => {
+                        pc_disc = true;
+                        if disconnect_deadline.is_none() {
+                            disconnect_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(ICE_DISCONNECT_GRACE_SECS),
+                            );
+                            logger::warn("session.pc_disconnect_grace_started", &[("session_id", &session_id)]);
+                            emit(TransportEvent::Notice("网络波动…".to_string()));
+                        }
+                    }
+                    AbortSignal::IceRecovered => {
+                        ice_disc = false;
+                        if !pc_disc && disconnect_deadline.take().is_some() {
+                            logger::info("session.ice_recovered", &[("session_id", &session_id)]);
+                        }
+                    }
+                    AbortSignal::PcRecovered => {
+                        pc_disc = false;
+                        if !ice_disc && disconnect_deadline.take().is_some() {
+                            logger::info("session.pc_recovered", &[("session_id", &session_id)]);
+                        }
+                    }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = deadline_opt {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if deadline_opt.is_some() => {
+                logger::warn(
+                    "session.disconnect_grace_expired",
+                    &[
+                        ("session_id", &session_id),
+                        ("ice_disconnected", if ice_disc { "true" } else { "false" }),
+                        ("pc_disconnected", if pc_disc { "true" } else { "false" }),
+                    ],
+                );
+                emit(TransportEvent::Error("连接断开".to_string()));
                 break;
             }
             _ = &mut ready_timeout, if !ready_done => {
+                if ready_seen.load(Ordering::Acquire) {
+                    continue;
+                }
                 logger::warn(
                     "session.ready_timeout",
                     &[
@@ -1006,6 +1359,7 @@ async fn run_session(
                     Ok(r) => {
                         let code = r.status().as_u16();
                         if r.status().is_success() {
+                            hb_fail_count = 0;
                             let j = r.json::<Value>().await.unwrap_or_default();
                             let total = j
                                 .get("total_billed_seconds")
@@ -1023,28 +1377,69 @@ async fn run_session(
                                 status_code: code,
                             });
                         } else {
+                            let body_txt = if code == 403 {
+                                r.text().await.unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             emit(TransportEvent::Heartbeat {
                                 session_id: session_id.clone(),
                                 delta_sec: 0,
                                 total_billed_sec,
                                 status_code: code,
                             });
-                            if code == 402 || code == 403 {
-                                emit(TransportEvent::Error("余额不足，会话已结束".to_string()));
-                                break;
-                            } else if code == 401 {
+                            if code == 401 {
                                 emit(TransportEvent::Error("API Key 无效 (401)".to_string()));
+                                skip_hangup = true;
+                                break;
+                            } else if code == 402 {
+                                emit(TransportEvent::Error("余额不足，会话已结束 (402)".to_string()));
+                                skip_hangup = true;
+                                break;
+                            } else if code == 403 {
+                                let msg = if is_quota_error_text(&body_txt) {
+                                    "余额不足，会话已结束 (403 insufficient_user_quota)"
+                                } else {
+                                    "权限受限，会话已结束 (403)"
+                                };
+                                emit(TransportEvent::Error(msg.to_string()));
+                                skip_hangup = true;
                                 break;
                             } else if code == 404 {
                                 logger::warn("session.heartbeat_not_found", &[("session_id", &session_id)]);
                                 emit(TransportEvent::Error("会话已结束 (404)".to_string()));
                                 skip_hangup = true;
                                 break;
+                            } else if code == 429 || code >= 500 {
+                                hb_fail_count += 1;
+                                logger::warn(
+                                    "session.heartbeat_retryable_fail",
+                                    &[
+                                        ("session_id", &session_id),
+                                        ("status", &code.to_string()),
+                                        ("streak", &hb_fail_count.to_string()),
+                                    ],
+                                );
+                                if hb_fail_count >= HEARTBEAT_CONSECUTIVE_FAIL_LIMIT {
+                                    emit(TransportEvent::Error("心跳连续失败，会话已结束".to_string()));
+                                    break;
+                                }
                             }
                         }
                     }
                     Err(e) => {
-                        logger::warn("session.heartbeat_err", &[("error", &e.to_string())]);
+                        hb_fail_count += 1;
+                        logger::warn(
+                            "session.heartbeat_err",
+                            &[
+                                ("error", &e.to_string()),
+                                ("streak", &hb_fail_count.to_string()),
+                            ],
+                        );
+                        if hb_fail_count >= HEARTBEAT_CONSECUTIVE_FAIL_LIMIT {
+                            emit(TransportEvent::Error("心跳网络连续失败，会话已结束".to_string()));
+                            break;
+                        }
                     }
                 }
             }
@@ -1052,28 +1447,20 @@ async fn run_session(
     }
 
     // Clean teardown + hangup billing settlement
-    capture_pipeline.stop();
+    capture_pipeline.stop_async().await;
     audio_pipeline.stop();
     let _ = dc.close().await;
     let _ = pc.close().await;
 
     if !session_id.is_empty() && !skip_hangup {
-        let hangup_url = format!("{}/v1/skydive/sessions/{}/hangup", active_base, session_id);
-        if let Ok(r) = http
-            .post(&hangup_url)
-            .header("Authorization", format!("Bearer {}", params.api_key))
-            .json(&json!({}))
-            .send()
-            .await
-        {
-            if r.status().is_success() {
-                if let Ok(j) = r.json::<Value>().await {
-                    if let Some(total) = j.get("total_billed_seconds").and_then(|v| v.as_u64()) {
-                        total_billed_sec = total;
-                    }
-                }
-            }
-        }
+        total_billed_sec = send_hangup(
+            &http,
+            &active_base,
+            &session_id,
+            &params.api_key,
+            total_billed_sec,
+        )
+        .await;
     }
 
     emit(TransportEvent::Disconnected {

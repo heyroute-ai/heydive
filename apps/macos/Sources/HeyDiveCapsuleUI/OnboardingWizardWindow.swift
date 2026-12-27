@@ -109,7 +109,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
     private func positionBelowCapsule() {
         guard let panel = panel else { return }
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         let pw = panel.frame.width
         let ph = panel.frame.height
         if let anchor = anchorFrameProvider?() {

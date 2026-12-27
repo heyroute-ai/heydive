@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.3.2";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
 pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
 
@@ -100,24 +100,31 @@ pub fn normalize_endpoint(raw: &str) -> String {
     {
         s = format!("https://{}", s);
     }
-    while s.ends_with('/') {
-        s.pop();
+    if let Some(idx) = s.find(['?', '#']) {
+        s.truncate(idx);
     }
-    for suffix in [
+    let suffixes = [
         "/v1/realtime/sd",
         "/realtime/sd",
         "/v1/skydive/sessions",
         "/skydive/sessions",
         "/v1",
-    ] {
-        if s.to_ascii_lowercase().ends_with(suffix) {
-            let new_len = s.len() - suffix.len();
-            s.truncate(new_len);
-            break;
+    ];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        while s.ends_with('/') {
+            s.pop();
+            changed = true;
         }
-    }
-    while s.ends_with('/') {
-        s.pop();
+        for suffix in suffixes {
+            if s.to_ascii_lowercase().ends_with(suffix) {
+                let new_len = s.len() - suffix.len();
+                s.truncate(new_len);
+                changed = true;
+                break;
+            }
+        }
     }
     if s.is_empty() {
         DEFAULT_ENDPOINT.to_string()
@@ -294,6 +301,14 @@ mod tests {
         assert_eq!(
             normalize_endpoint("cn.heydive.shop/v1/skydive/sessions"),
             "https://cn.heydive.shop"
+        );
+        assert_eq!(
+            normalize_endpoint("https://cn.heydive.work/v1/skydive/sessions/v1/?foo=bar#baz"),
+            "https://cn.heydive.work"
+        );
+        assert_eq!(
+            normalize_endpoint("https://cn.heydive.work/v1/realtime/sd#frag"),
+            "https://cn.heydive.work"
         );
         assert_eq!(normalize_endpoint("   "), DEFAULT_ENDPOINT);
 

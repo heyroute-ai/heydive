@@ -1,6 +1,6 @@
 use crate::logger;
 use bytes::Bytes;
-use openh264::encoder::{Encoder, EncoderConfig};
+use openh264::encoder::{Encoder, EncoderConfig, SpsPpsStrategy};
 use openh264::formats::YUVBuffer;
 use openh264::OpenH264API;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,9 +141,36 @@ impl ScreenCapturePipeline {
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            let _ = thread::Builder::new()
+                .name("heydive-capture-join".to_string())
+                .spawn(move || {
+                    let _ = h.join();
+                });
         }
         logger::info("capture.stopped", &[]);
+    }
+
+    pub async fn stop_async(mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.worker.take() {
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    let _ = h.join();
+                }),
+            )
+            .await;
+            if res.is_err() {
+                logger::warn("capture.stop_timeout", &[]);
+            }
+        }
+        logger::info("capture.stopped", &[]);
+    }
+}
+
+impl Drop for ScreenCapturePipeline {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
     }
 }
 
@@ -374,7 +401,8 @@ fn run_capture_loop(
 ) {
     let cfg = EncoderConfig::new()
         .max_frame_rate(spec.target_fps as f32)
-        .set_bitrate_bps(1_600_000);
+        .set_bitrate_bps(1_600_000)
+        .sps_pps_strategy(SpsPpsStrategy::ConstantId);
     let Ok(mut encoder) = Encoder::with_api_config(OpenH264API::from_source(), cfg) else {
         logger::error("capture.openh264_init_failed", &[]);
         return;
@@ -389,6 +417,8 @@ fn run_capture_loop(
     let idle_interval = Duration::from_millis(1000 / spec.idle_fps.max(1) as u64);
     let mut last_send = Instant::now() - active_interval;
     let mut last_dims: (u32, u32) = (target_w, target_h);
+    let keyframe_interval = (spec.target_fps * 2).max(1) as u64;
+    let mut frame_index: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         let mut got_new_frame = false;
@@ -434,6 +464,13 @@ fn run_capture_loop(
                 &mut yuv_buf,
             );
             let yuv = YUVBuffer::from_vec(yuv_buf.clone(), target_w as usize, target_h as usize);
+            // Force a periodic IDR keyframe (~every 2s) so new receivers and packet loss recover promptly.
+            if frame_index == 0 || frame_index % keyframe_interval == 0 {
+                // SAFETY: `encoder` is uniquely owned on this capture thread and initialized successfully.
+                unsafe {
+                    let _ = encoder.raw_api().force_intra_frame(true);
+                }
+            }
             if let Ok(bitstream) = encoder.encode(&yuv) {
                 let nal_bytes = bitstream.to_vec();
                 if !nal_bytes.is_empty() {
@@ -446,6 +483,7 @@ fn run_capture_loop(
                     let track = Arc::clone(&video_track);
                     let _ = rt.block_on(async move { track.write_sample(&sample).await });
                     last_send = Instant::now();
+                    frame_index = frame_index.wrapping_add(1);
                 }
             }
         } else {

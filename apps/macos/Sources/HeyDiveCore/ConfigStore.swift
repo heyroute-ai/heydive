@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 
 public enum HeyDiveConfigStore {
-    public static let version = "0.3.1"
+    public static let version = "0.3.2"
     public static let bundleIdentifier = "ai.heyroute.heydive"
     public static let defaultEndpoint = "https://cn.heydive.work"
     public static let domesticSignalingPool: [String] = [
@@ -69,14 +69,25 @@ public enum HeyDiveConfigStore {
         if !s.lowercased().hasPrefix("https://") && !s.lowercased().hasPrefix("http://") {
             s = "https://" + s
         }
-        while s.hasSuffix("/") { s.removeLast() }
-        for suffix in ["/v1/realtime/sd", "/realtime/sd", "/v1/skydive/sessions", "/skydive/sessions", "/v1"] {
-            if s.lowercased().hasSuffix(suffix) {
-                s = String(s.dropLast(suffix.count))
-                break
+        if let qIdx = s.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            s = String(s[..<qIdx])
+        }
+        let suffixes = ["/v1/realtime/sd", "/realtime/sd", "/v1/skydive/sessions", "/skydive/sessions", "/v1"]
+        var changed = true
+        while changed {
+            changed = false
+            while s.hasSuffix("/") {
+                s.removeLast()
+                changed = true
+            }
+            for suffix in suffixes {
+                if s.lowercased().hasSuffix(suffix) {
+                    s = String(s.dropLast(suffix.count))
+                    changed = true
+                    break
+                }
             }
         }
-        while s.hasSuffix("/") { s.removeLast() }
         return s.isEmpty ? defaultEndpoint : s
     }
 

@@ -11,6 +11,10 @@ VERIFY_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "[HeyDive] Error: --out requires a non-empty path argument" >&2
+        exit 1
+      fi
       EXPLICIT_OUT="$2"
       shift 2
       ;;
@@ -25,7 +29,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-echo "[HeyDive] Building modular SwiftPM workspace (${MACOS_ROOT})..."
+CONFIG_SWIFT="${MACOS_ROOT}/Sources/HeyDiveCore/ConfigStore.swift"
+APP_VERSION="$(sed -n 's/.*public static let version = "\([^"]*\)".*/\1/p' "${CONFIG_SWIFT}" | head -n 1)"
+if [[ -z "${APP_VERSION}" ]]; then
+  echo "[HeyDive] Error: failed to read version from ${CONFIG_SWIFT}" >&2
+  exit 1
+fi
+CORE_VERSION="${APP_VERSION%%-*}"
+if [[ ! "${CORE_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+  echo "[HeyDive] Error: invalid semver '${APP_VERSION}' in ${CONFIG_SWIFT}" >&2
+  exit 1
+fi
+BUILD_NUMBER="$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))"
+HOST_ARCH="$(uname -m)"
+ARCHIVE_NAME="HeyDive-macos-${HOST_ARCH}.zip"
+
+echo "[HeyDive] Building modular SwiftPM workspace (${MACOS_ROOT}, v${APP_VERSION}, build ${BUILD_NUMBER}, arch ${HOST_ARCH})..."
 cd "${MACOS_ROOT}"
 swift build -c release
 
@@ -35,8 +54,26 @@ if [[ ! -x "${BIN_PATH}" ]]; then
   exit 1
 fi
 
+verify_doctor_json() {
+  local bin="$1"
+  local doctor_out
+  doctor_out="$("${bin}" --doctor)"
+  echo "${doctor_out}"
+  DOCTOR_OUT="${doctor_out}" EXPECTED_VERSION="${APP_VERSION}" python3 - <<'PY'
+import json, os, sys
+raw = os.environ["DOCTOR_OUT"]
+expected = os.environ["EXPECTED_VERSION"]
+data = json.loads(raw)
+if not data.get("ok"):
+    raise SystemExit(f"Doctor reported ok={data.get('ok')}")
+actual = data.get("version")
+if actual != expected:
+    raise SystemExit(f"Doctor version mismatch: actual={actual} expected={expected}")
+PY
+}
+
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
-  "${BIN_PATH}" --doctor
+  verify_doctor_json "${BIN_PATH}"
   exit 0
 fi
 
@@ -68,7 +105,7 @@ mkdir -p "${OUT_APP}/Contents/MacOS" "${OUT_APP}/Contents/Resources"
 cp "${BIN_PATH}" "${OUT_APP}/Contents/MacOS/HeyDive"
 chmod +x "${OUT_APP}/Contents/MacOS/HeyDive"
 
-cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
+cat > "${OUT_APP}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -84,9 +121,9 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.3.1</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>301</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -112,10 +149,10 @@ if [[ -z "${EXPLICIT_OUT}" ]]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "${DIST_DIR}/HeyDive.app" 2>/dev/null || true
     rm -rf "${DIST_DIR}/HeyDive.app"
   fi
-  rm -f "${DIST_DIR}/HeyDive-macos-arm64.zip" "${DIST_DIR}/SHA256SUMS.txt"
-  ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${DIST_DIR}/HeyDive-macos-arm64.zip"
-  (cd "${DIST_DIR}" && shasum -a 256 HeyDive-macos-arm64.zip > SHA256SUMS.txt)
-  echo "[HeyDive] Packaged release archive at ${DIST_DIR}/HeyDive-macos-arm64.zip"
+  rm -f "${DIST_DIR}/${ARCHIVE_NAME}" "${DIST_DIR}/SHA256SUMS.txt"
+  ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${DIST_DIR}/${ARCHIVE_NAME}"
+  (cd "${DIST_DIR}" && shasum -a 256 "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+  echo "[HeyDive] Packaged release archive at ${DIST_DIR}/${ARCHIVE_NAME}"
   cat "${DIST_DIR}/SHA256SUMS.txt"
 else
   echo "[HeyDive] Built and signed ${OUT_APP}"

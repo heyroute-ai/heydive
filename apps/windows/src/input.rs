@@ -509,7 +509,7 @@ impl WindowsInputEngine {
                 if let Some(vk) = modifier_to_vk(&k) {
                     if let Ok(mut mods) = self.held_modifiers.lock() {
                         if mods.insert(k) {
-                            send_vk(vk, true);
+                            return send_vk(vk, true);
                         }
                     }
                     return true;
@@ -517,7 +517,7 @@ impl WindowsInputEngine {
                 if let Some(vk) = key_name_to_vk(&k) {
                     if let Ok(mut keys) = self.held_vkeys.lock() {
                         if keys.insert(vk) {
-                            send_vk(vk, true);
+                            return send_vk(vk, true);
                         }
                     }
                 }
@@ -539,20 +539,19 @@ impl WindowsInputEngine {
                     if let Ok(mut mods) = self.held_modifiers.lock() {
                         mods.remove(&k);
                     }
-                    send_vk(vk, false);
-                    return true;
+                    return send_vk(vk, false);
                 }
                 if let Some(vk) = key_name_to_vk(&k) {
                     if let Ok(mut keys) = self.held_vkeys.lock() {
                         keys.remove(&vk);
                     }
-                    send_vk(vk, false);
+                    return send_vk(vk, false);
                 }
                 true
             }
             "computer.move" => {
                 if let Some((x, y)) = extract_xy(cmd, vw, vh, sw, sh) {
-                    send_mouse_move(x, y);
+                    return send_mouse_move(x, y);
                 }
                 true
             }
@@ -580,25 +579,26 @@ impl WindowsInputEngine {
                 overlay.fade_out_for_desktop_action();
                 overlay.show_click_ripple(pt);
 
+                let mut ok = true;
                 if explicit.is_some() {
-                    send_mouse_move(pt.0, pt.1);
+                    ok &= send_mouse_move(pt.0, pt.1);
                     thread::sleep(Duration::from_millis(12));
                 }
 
                 let mod_vks: Vec<u16> = extra_mods.iter().filter_map(|m| modifier_to_vk(m)).collect();
                 for &vk in &mod_vks {
-                    send_vk(vk, true);
+                    ok &= send_vk(vk, true);
                 }
                 for _ in 0..clicks {
-                    send_mouse_button(&btn, true);
+                    ok &= send_mouse_button(&btn, true);
                     thread::sleep(Duration::from_millis(16));
-                    send_mouse_button(&btn, false);
+                    ok &= send_mouse_button(&btn, false);
                     thread::sleep(Duration::from_millis(16));
                 }
                 for &vk in mod_vks.iter().rev() {
-                    send_vk(vk, false);
+                    ok &= send_vk(vk, false);
                 }
-                true
+                ok
             }
             "computer.drag" | "computer.mouse_button_hold" => {
                 let raw_path = cmd
@@ -614,14 +614,17 @@ impl WindowsInputEngine {
                         .and_then(|v| v.as_str())
                         .unwrap_or("left")
                         .to_ascii_lowercase();
+                    let mut ok = true;
                     if let Some((x, y)) = extract_xy(cmd, vw, vh, sw, sh) {
-                        send_mouse_move(x, y);
+                        ok &= send_mouse_move(x, y);
                     }
-                    send_mouse_button(&btn, true);
-                    if let Ok(mut held) = self.held_mouse_button.lock() {
-                        *held = Some(btn);
+                    ok &= send_mouse_button(&btn, true);
+                    if ok {
+                        if let Ok(mut held) = self.held_mouse_button.lock() {
+                            *held = Some(btn);
+                        }
                     }
-                    return true;
+                    return ok;
                 }
                 overlay.fade_out_for_desktop_action();
                 if let Some(arr) = raw_path {
@@ -630,15 +633,15 @@ impl WindowsInputEngine {
                         .filter_map(|item| parse_point_item(item, vw, vh, sw, sh))
                         .collect();
                     if pts.len() >= 2 {
-                        send_mouse_move(pts[0].0, pts[0].1);
-                        send_mouse_button("left", true);
+                        let mut ok = send_mouse_move(pts[0].0, pts[0].1);
+                        ok &= send_mouse_button("left", true);
                         thread::sleep(Duration::from_millis(18));
                         for &(px, py) in &pts[1..] {
-                            send_mouse_move(px, py);
+                            ok &= send_mouse_move(px, py);
                             thread::sleep(Duration::from_millis(12));
                         }
-                        send_mouse_button("left", false);
-                        return true;
+                        ok &= send_mouse_button("left", false);
+                        return ok;
                     }
                 }
                 let p0 = map_point(
@@ -657,31 +660,32 @@ impl WindowsInputEngine {
                     sw,
                     sh,
                 );
-                send_mouse_move(p0.0, p0.1);
-                send_mouse_button("left", true);
+                let mut ok = send_mouse_move(p0.0, p0.1);
+                ok &= send_mouse_button("left", true);
                 thread::sleep(Duration::from_millis(20));
                 for step in 1..=8 {
                     let t = step as f32 / 8.0;
-                    send_mouse_move(p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
+                    ok &= send_mouse_move(p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
                     thread::sleep(Duration::from_millis(10));
                 }
-                send_mouse_button("left", false);
-                true
+                ok &= send_mouse_button("left", false);
+                ok
             }
             "computer.scroll" => {
                 overlay.fade_out_for_desktop_action();
+                let mut ok = true;
                 if let Some((x, y)) = extract_xy(cmd, vw, vh, sw, sh) {
-                    send_mouse_move(x, y);
+                    ok &= send_mouse_move(x, y);
                 }
                 let dx = to_num(cmd.get("delta_x").or_else(|| cmd.get("dx")), 0.0).round() as i32;
                 let dy = to_num(cmd.get("delta_y").or_else(|| cmd.get("dy")), 0.0).round() as i32;
-                send_mouse_scroll(dx, dy);
-                true
+                ok &= send_mouse_scroll(dx, dy);
+                ok
             }
             "computer.text" => {
                 overlay.fade_out_for_desktop_action();
                 if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-                    send_unicode_text(text);
+                    return send_unicode_text(text);
                 }
                 true
             }
@@ -706,18 +710,15 @@ impl WindowsInputEngine {
                     .unwrap_or_default();
 
                 if key == "show_desktop" {
-                    press_vk_chord(0x44, &[0x5B]); // Win+D
-                    return true;
+                    return press_vk_chord(0x44, &[0x5B]); // Win+D
                 }
                 if let Some(vk) = key_name_to_vk(&key) {
                     let mod_vks: Vec<u16> =
                         extra_mods.iter().filter_map(|m| modifier_to_vk(m)).collect();
-                    press_vk_chord(vk, &mod_vks);
-                    return true;
+                    return press_vk_chord(vk, &mod_vks);
                 }
                 if raw_key.chars().count() == 1 {
-                    send_unicode_text(raw_key);
-                    return true;
+                    return send_unicode_text(raw_key);
                 }
                 false
             }
@@ -946,7 +947,7 @@ fn foreground_process_name() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn send_mouse_move(x: f32, y: f32) {
+fn send_mouse_move(x: f32, y: f32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
@@ -975,15 +976,17 @@ fn send_mouse_move(x: f32, y: f32) {
                 },
             },
         };
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 0
     }
 }
 
 #[cfg(not(windows))]
-fn send_mouse_move(_x: f32, _y: f32) {}
+fn send_mouse_move(_x: f32, _y: f32) -> bool {
+    true
+}
 
 #[cfg(windows)]
-fn send_mouse_button(button: &str, down: bool) {
+fn send_mouse_button(button: &str, down: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
         MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
@@ -1011,16 +1014,16 @@ fn send_mouse_button(button: &str, down: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 0 }
 }
 
 #[cfg(not(windows))]
-fn send_mouse_button(_button: &str, _down: bool) {}
+fn send_mouse_button(_button: &str, _down: bool) -> bool {
+    true
+}
 
 #[cfg(windows)]
-fn send_mouse_scroll(dx: i32, dy: i32) {
+fn send_mouse_scroll(dx: i32, dy: i32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
@@ -1056,18 +1059,19 @@ fn send_mouse_scroll(dx: i32, dy: i32) {
             },
         });
     }
-    if !inputs.is_empty() {
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+    if inputs.is_empty() {
+        return true;
     }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) != 0 }
 }
 
 #[cfg(not(windows))]
-fn send_mouse_scroll(_dx: i32, _dy: i32) {}
+fn send_mouse_scroll(_dx: i32, _dy: i32) -> bool {
+    true
+}
 
 #[cfg(windows)]
-fn send_vk(vk: u16, down: bool) {
+fn send_vk(vk: u16, down: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
@@ -1088,31 +1092,33 @@ fn send_vk(vk: u16, down: bool) {
             },
         },
     };
-    unsafe {
-        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 0 }
 }
 
 #[cfg(not(windows))]
-fn send_vk(_vk: u16, _down: bool) {}
+fn send_vk(_vk: u16, _down: bool) -> bool {
+    true
+}
 
-fn press_vk_chord(vk: u16, mod_vks: &[u16]) {
+fn press_vk_chord(vk: u16, mod_vks: &[u16]) -> bool {
+    let mut ok = true;
     for &m in mod_vks {
-        send_vk(m, true);
+        ok &= send_vk(m, true);
         thread::sleep(Duration::from_millis(6));
     }
-    send_vk(vk, true);
+    ok &= send_vk(vk, true);
     thread::sleep(Duration::from_millis(10));
-    send_vk(vk, false);
+    ok &= send_vk(vk, false);
     thread::sleep(Duration::from_millis(8));
     for &m in mod_vks.iter().rev() {
-        send_vk(m, false);
+        ok &= send_vk(m, false);
         thread::sleep(Duration::from_millis(6));
     }
+    ok
 }
 
 #[cfg(windows)]
-fn send_unicode_text(text: &str) {
+fn send_unicode_text(text: &str) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         VIRTUAL_KEY,
@@ -1120,11 +1126,15 @@ fn send_unicode_text(text: &str) {
 
     for ch in text.chars() {
         if ch == '\n' || ch == '\r' {
-            press_vk_chord(0x0D, &[]);
+            if !press_vk_chord(0x0D, &[]) {
+                return false;
+            }
             continue;
         }
         if ch == '\t' {
-            press_vk_chord(0x09, &[]);
+            if !press_vk_chord(0x09, &[]) {
+                return false;
+            }
             continue;
         }
         let mut buf = [0u16; 2];
@@ -1156,15 +1166,19 @@ fn send_unicode_text(text: &str) {
                 },
             });
         }
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return false;
         }
         thread::sleep(Duration::from_millis(6));
     }
+    true
 }
 
 #[cfg(not(windows))]
-fn send_unicode_text(_text: &str) {}
+fn send_unicode_text(_text: &str) -> bool {
+    true
+}
 
 /// Register global Raw Input listeners (mouse & keyboard) on `hwnd` to detect physical human input.
 #[cfg(windows)]

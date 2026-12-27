@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
 import HeyDiveCore
 import HeyDiveInputEngine
@@ -74,11 +75,20 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private var sessionTimer: Timer?
     private var sessionStartUptime: TimeInterval?
+    private var readyWatchdogItem: DispatchWorkItem?
+    private var iceDisconnectGraceItem: DispatchWorkItem?
+    private var terminateTimeoutItem: DispatchWorkItem?
+    private var signalSources: [DispatchSourceSignal] = []
+    private var sleepObserver: NSObjectProtocol?
     private var toastUntilUptime: TimeInterval = 0
     private var toastGeneration: UInt64 = 0
 
     private var isConnected = false
     private var isConnecting = false
+    private var readySeen = false
+    private var pendingTerminate = false
+    private var terminateReplied = false
+    private var connectAttemptSeq: UInt64 = 0
     private var isMicMuted = false
     private var allowInputControl = true
     private var guardHighRiskApps = true
@@ -96,9 +106,23 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         HeyDivePermissionManager.reconcileOnLaunch()
         setupMainMenu()
 
-        let screen = NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            HeyDiveLogger.error("app.no_screen_available")
+            return
+        }
         overlayPanel = ClickThroughOverlayPanel(screen: screen, excludeFromCapture: true)
         overlayPanel.orderFrontRegardless()
+
+        capturer.onStreamStopped = { [weak self] err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                HeyDiveLogger.error("capture.stopped_with_error", fields: ["error": err.localizedDescription])
+                if self.isConnected || self.isConnecting {
+                    self.emergencyStop(reason: "screen_capture_stopped")
+                    self.showTemporaryStatus("录屏中断", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.6)
+                }
+            }
+        }
 
         inputEngine.startCourtesyMonitor()
         inputEngine.onCourtesyYield = { [weak self] _ in
@@ -134,6 +158,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         setupMinimalFloatingPill(screen: screen)
         setupPromptDrawer(screen: screen)
         setupEmergencyKillSwitches()
+        setupLifecycleObservers()
 
         HeyDiveLogger.info("app.launch", fields: [
             "version": HeyDiveConfigStore.version,
@@ -644,6 +669,117 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         startLiveSession()
     }
 
+    private func setupLifecycleObservers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            if self.isConnected || self.isConnecting || !self.activeSessionId.isEmpty {
+                HeyDiveLogger.info("app.system_will_sleep", fields: ["session_id": self.activeSessionId])
+                self.emergencyStop(reason: "system_will_sleep")
+            }
+        }
+
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            src.setEventHandler { [weak self] in
+                guard let self = self else { exit(0) }
+                HeyDiveLogger.info("app.signal_received", fields: ["signal": sig])
+                if self.isConnected || self.isConnecting || !self.activeSessionId.isEmpty {
+                    NSApp.terminate(nil)
+                } else {
+                    exit(0)
+                }
+            }
+            src.resume()
+            signalSources.append(src)
+        }
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if !isConnected && !isConnecting && activeSessionId.isEmpty {
+            return .terminateNow
+        }
+        if pendingTerminate {
+            return .terminateLater
+        }
+        pendingTerminate = true
+        terminateReplied = false
+        emergencyStop(reason: "app_terminate")
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.finishTerminationReply(sender)
+        }
+        terminateTimeoutItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: timeout)
+        return .terminateLater
+    }
+
+    private func finishTerminationReply(_ sender: NSApplication = NSApp) {
+        guard pendingTerminate && !terminateReplied else { return }
+        terminateReplied = true
+        terminateTimeoutItem?.cancel()
+        terminateTimeoutItem = nil
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func cancelHandshakeTimers() {
+        readyWatchdogItem?.cancel()
+        readyWatchdogItem = nil
+        iceDisconnectGraceItem?.cancel()
+        iceDisconnectGraceItem = nil
+    }
+
+    private func scheduleReadyWatchdog() {
+        readyWatchdogItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.readyWatchdogItem = nil
+            guard !self.readySeen && self.isConnecting && !self.isConnected else { return }
+            HeyDiveLogger.warn("session.ready_timeout", fields: ["session_id": self.activeSessionId])
+            self.emergencyStop(reason: "ready_timeout")
+            self.showTemporaryStatus("握手超时", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.6)
+        }
+        readyWatchdogItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: item)
+    }
+
+    private func scheduleIceDisconnectGrace() {
+        guard iceDisconnectGraceItem == nil else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.iceDisconnectGraceItem = nil
+            guard self.isConnected || self.isConnecting else { return }
+            HeyDiveLogger.warn("session.ice_disconnect_timeout", fields: ["session_id": self.activeSessionId])
+            self.emergencyStop(reason: "ice_disconnected")
+            self.showTemporaryStatus("连接断开", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.2)
+        }
+        iceDisconnectGraceItem = item
+        showTemporaryStatus("网络波动…", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 6.0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: item)
+    }
+
+    private func cancelIceDisconnectGrace() {
+        iceDisconnectGraceItem?.cancel()
+        iceDisconnectGraceItem = nil
+    }
+
+    private func resetSessionUIState() {
+        cancelHandshakeTimers()
+        stopSessionTimer()
+        activeSessionId = ""
+        lastTotalBilledSec = 0
+        readySeen = false
+        isConnecting = false
+        isConnected = false
+        inputEngine.releaseAll()
+        updateCallControlsVisual()
+        refreshRestingStatusDisplay()
+    }
+
     private func startLiveSession() {
         guard !isConnected && !isConnecting else { return }
         guard transport.isEngineReady else {
@@ -658,6 +794,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        connectAttemptSeq &+= 1
+        let attemptSeq = connectAttemptSeq
+        readySeen = false
         isConnecting = true
         toastUntilUptime = 0
         updateCallControlsVisual()
@@ -669,13 +808,21 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         ])
 
         Task {
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                _ = await AVCaptureDevice.requestAccess(for: .audio)
+            }
+            let stillActiveAfterMic = await MainActor.run {
+                self.connectAttemptSeq == attemptSeq && self.isConnecting
+            }
+            guard stillActiveAfterMic else { return }
+
+            let canUseMic = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
             do {
-                if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-                    _ = await AVCaptureDevice.requestAccess(for: .audio)
-                }
-                let canUseMic = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
                 try await capturer.startCapture()
-                await MainActor.run {
+                let shouldConnect = await MainActor.run { () -> Bool in
+                    guard self.connectAttemptSeq == attemptSeq && self.isConnecting else {
+                        return false
+                    }
                     self.screenCaptureVerified = true
                     self.transport.connect(
                         baseUrl: baseUrl,
@@ -687,14 +834,16 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         width: self.capturer.captureWidth,
                         height: self.capturer.captureHeight
                     )
+                    return true
+                }
+                if !shouldConnect {
+                    await capturer.stopCapture()
                 }
             } catch {
                 HeyDiveLogger.error("session.capture_failed", fields: ["error": error.localizedDescription])
                 await MainActor.run {
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.updateCallControlsVisual()
-                    self.refreshRestingStatusDisplay()
+                    guard self.connectAttemptSeq == attemptSeq && self.isConnecting else { return }
+                    self.resetSessionUIState()
                     self.wizardWindow.present(connectAfterFinish: true)
                 }
             }
@@ -702,6 +851,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func emergencyStop(reason: String = "manual") {
+        connectAttemptSeq &+= 1
         let elapsed = sessionStartUptime.map { max(0, Int(ProcessInfo.processInfo.systemUptime - $0)) } ?? 0
         HeyDiveLogger.info("session.stopping", fields: [
             "reason": reason,
@@ -709,19 +859,14 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             "elapsed_sec": elapsed,
             "last_total_billed_sec": lastTotalBilledSec
         ])
-        inputEngine.releaseAll()
         overlayPanel.canvas.clearImmediately()
-        stopSessionTimer()
         Task { await capturer.stopCapture() }
 
         let baseUrl = HeyDiveConfigStore.loadEndpoint()
         let apiKey = HeyDiveConfigStore.loadAPIKey()
         transport.disconnect(baseUrl: baseUrl, apiKey: apiKey)
 
-        isConnecting = false
-        isConnected = false
-        updateCallControlsVisual()
-        refreshRestingStatusDisplay()
+        resetSessionUIState()
     }
 
     private func handleTransportEvent(_ event: RealtimeTransportEvent) {
@@ -736,16 +881,53 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 "state": state
             ])
             if state == "connected" || state == "completed" {
-                if !isConnected {
-                    isConnecting = false
-                    isConnected = true
-                    updateCallControlsVisual()
-                    startSessionTimer()
+                cancelIceDisconnectGrace()
+                if isConnecting && !isConnected {
+                    // Do NOT mark connected or start timer until session.created (ready) arrives.
+                    statusLabel.stringValue = "通道握手…"
+                } else if isConnected {
+                    toastUntilUptime = 0
+                    refreshRestingStatusDisplay()
                 }
-            } else if state == "failed" {
-                showTemporaryStatus("连接断开", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1))
-                emergencyStop(reason: "ice_failed")
+            } else if state == "disconnected" {
+                if isConnected || isConnecting {
+                    scheduleIceDisconnectGrace()
+                }
+            } else if state == "failed" || state == "closed" {
+                if isConnected || isConnecting {
+                    emergencyStop(reason: state == "failed" ? "ice_failed" : "ice_closed")
+                    showTemporaryStatus("连接断开", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.2)
+                }
             }
+        case .dataChannelOpen:
+            HeyDiveLogger.info("session.dc_open", fields: ["session_id": activeSessionId])
+            if isConnecting && !isConnected {
+                statusLabel.stringValue = "就绪中…"
+            }
+        case let .micStatus(available, reason):
+            if !available {
+                HeyDiveLogger.warn("audio.mic_unavailable", fields: [
+                    "session_id": activeSessionId,
+                    "reason": reason
+                ])
+                if isConnected || isConnecting {
+                    showTemporaryStatus("无麦·仅听", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 2.6)
+                }
+            }
+        case let .notice(msg):
+            HeyDiveLogger.warn("session.notice", fields: [
+                "session_id": activeSessionId,
+                "message": msg
+            ])
+            if !msg.isEmpty {
+                showTemporaryStatus(String(msg.prefix(6)), dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 2.2)
+            }
+        case let .dcSendError(op, msg):
+            HeyDiveLogger.warn("datachannel.send_failed", fields: [
+                "session_id": activeSessionId,
+                "op": op,
+                "error": msg
+            ])
         case let .sessionCreated(sessionId, heartbeatSec, initialBilledSec):
             activeSessionId = sessionId
             lastTotalBilledSec = initialBilledSec
@@ -754,6 +936,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 "heartbeat_sec": heartbeatSec,
                 "initial_billed_sec": initialBilledSec
             ])
+            if isConnecting && !isConnected && !readySeen {
+                scheduleReadyWatchdog()
+            }
         case let .heartbeat(sessionId, deltaSec, totalBilledSec, statusCode):
             lastTotalBilledSec = totalBilledSec
             HeyDiveLogger.info("session.heartbeat", fields: [
@@ -763,6 +948,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 "http_status": statusCode
             ])
         case .ready:
+            readySeen = true
+            cancelHandshakeTimers()
             HeyDiveLogger.info("session.ready", fields: ["session_id": activeSessionId])
             if !isConnected {
                 isConnecting = false
@@ -777,21 +964,38 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                     "total_billed_sec": totalBilledSec
                 ])
             }
-            activeSessionId = ""
-            lastTotalBilledSec = 0
-            inputEngine.releaseAll()
-            stopSessionTimer()
             Task { await capturer.stopCapture() }
-            isConnecting = false
-            isConnected = false
-            updateCallControlsVisual()
-            refreshRestingStatusDisplay()
+            resetSessionUIState()
+            if pendingTerminate {
+                finishTerminationReply()
+            }
         case let .error(msg):
             HeyDiveLogger.error("session.error", fields: [
                 "session_id": activeSessionId,
                 "message": msg
             ])
-            showTemporaryStatus("连接异常", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.8)
+            let short: String
+            if msg.contains("401") {
+                short = "密钥无效"
+            } else if msg.contains("402") || msg.contains("insufficient_user_quota") || msg.contains("余额") {
+                short = "余额不足"
+            } else if msg.contains("403") {
+                short = "无权访问"
+            } else if msg.contains("404") {
+                short = "会话已断开"
+            } else if msg.contains("分组") {
+                short = "分组不支持"
+            } else if msg.contains("超时") {
+                short = "握手超时"
+            } else if msg.contains("心跳") {
+                short = "心跳中断"
+            } else {
+                short = "连接异常"
+            }
+            overlayPanel.canvas.clearImmediately()
+            Task { await capturer.stopCapture() }
+            resetSessionUIState()
+            showTemporaryStatus(short, dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.8)
         case let .commands(updates, vw, vh, baseUs):
             let allowInput = allowInputControl
             let canvasRef = overlayPanel.canvas
