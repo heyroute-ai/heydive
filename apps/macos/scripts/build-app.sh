@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CALLER_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACOS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${MACOS_ROOT}/dist"
@@ -43,7 +44,11 @@ fi
 # and System Settings -> Privacy & Security NEVER index a duplicate HeyDive.app in dist/.
 STAGE_TMP=""
 if [[ -n "${EXPLICIT_OUT}" ]]; then
-  OUT_APP="${EXPLICIT_OUT}"
+  if [[ "${EXPLICIT_OUT}" == /* ]]; then
+    OUT_APP="${EXPLICIT_OUT}"
+  else
+    OUT_APP="${CALLER_PWD}/${EXPLICIT_OUT}"
+  fi
 else
   STAGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/heydive-stage.XXXXXX")"
   OUT_APP="${STAGE_TMP}/HeyDive.app"
