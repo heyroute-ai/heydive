@@ -6,257 +6,239 @@ import HeyDiveCore
 import HeyDiveInputEngine
 
 public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
+    private enum ActiveStep: Equatable {
+        case credentials
+        case screenRecording
+        case accessibility
+        case statusOverview
+    }
+
+    private var panel: FloatingStepPanel?
     private var pollTimer: Timer?
 
-    private var screenBadge: NSTextField!
-    private var screenHelperRow: NSView!
-    private var axBadge: NSTextField!
-    private var micBadge: NSTextField!
-    private var credBadge: NSTextField!
+    private var stepBadgeLabel: NSTextField!
+    private var titleLabel: NSTextField!
+    private var bodyLabel: NSTextField!
+    private var closeBtn: NSButton!
 
-    private var credSummaryView: NSView!
-    private var credHostLabel: NSTextField!
-    private var credEditView: NSView!
+    private var actionContainer: NSView!
+    private var primaryBtn: NSButton!
+    private var secondaryBtn: NSButton!
+
+    private var credContainer: NSView!
     private var urlField: NSTextField!
     private var keyField: NSSecureTextField!
+    private var saveCredBtn: NSButton!
 
-    private var finishBtn: NSButton!
-    private var footerHint: NSTextField!
-
-    private var isEditingCredentials = false
+    private var currentStep: ActiveStep?
+    private var waitingForScreenToggle = false
+    private var waitingForAXToggle = false
+    private var forceCredentialsMode = false
+    private var manualInspectionMode = false
     private var connectOnFinish = false
-    public var onComplete: ((Bool) -> Void)?
+    private var isAutoClosing = false
+
+    public var anchorFrameProvider: (() -> NSRect?)?
     public var isScreenCaptureVerified: (() -> Bool)?
+    public var onComplete: ((Bool) -> Void)?
 
     public override init() {
         super.init()
     }
 
-    public static func needsInitialOnboarding(screenCaptureVerified: Bool) -> Bool {
-        let hasKey = !HeyDiveConfigStore.loadAPIKey().isEmpty
-        let hasScreen = CGPreflightScreenCaptureAccess() || screenCaptureVerified
-        if !hasKey || !hasScreen {
-            return true
-        }
-        let completedOnce = UserDefaults.standard.bool(forKey: "heydive_onboarding_completed")
-        let hasAX = MacInputEngine.isAccessibilityTrusted(prompt: false)
-        return !hasAX && !completedOnce
-    }
-
-    public func present(connectAfterFinish: Bool = false, forceEditCredentials: Bool = false) {
+    public func present(
+        connectAfterFinish: Bool = false,
+        forceEditCredentials: Bool = false,
+        manualInspection: Bool = false
+    ) {
+        isAutoClosing = false
         connectOnFinish = connectAfterFinish
-        if forceEditCredentials || HeyDiveConfigStore.loadAPIKey().isEmpty {
-            isEditingCredentials = true
-        }
+        forceCredentialsMode = forceEditCredentials
+        manualInspectionMode = manualInspection
 
-        NSApp.setActivationPolicy(.regular)
-
-        if window == nil {
-            buildWindow()
+        if panel == nil {
+            buildPanel()
         }
         syncCredentialFields()
-        refreshStates()
+        currentStep = nil
+        evaluateAndRenderStep()
+        positionBelowCapsule()
 
-        window?.center()
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-
-        pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.refreshStates()
+        if forceCredentialsMode || HeyDiveConfigStore.loadAPIKey().isEmpty {
+            NSApp.setActivationPolicy(.regular)
+            panel?.allowKeyFocus = true
+            panel?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            panel?.allowKeyFocus = false
+            panel?.orderFrontRegardless()
         }
+
+        startPolling()
+    }
+
+    public func repositionIfVisible() {
+        guard panel?.isVisible == true else { return }
+        positionBelowCapsule()
     }
 
     public func close() {
-        pollTimer?.invalidate()
-        pollTimer = nil
-        window?.orderOut(nil)
+        stopPolling()
+        waitingForScreenToggle = false
+        waitingForAXToggle = false
+        forceCredentialsMode = false
+        manualInspectionMode = false
+        panel?.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
     }
 
-    public func windowWillClose(_ notification: Notification) {
-        pollTimer?.invalidate()
-        pollTimer = nil
-        NSApp.setActivationPolicy(.accessory)
+    private func startPolling() {
+        stopPolling()
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.tickPermissionCheck()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
-    private func buildWindow() {
-        let w: CGFloat = 520
-        let h: CGFloat = 510
-        let win = NSWindow(
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    private func positionBelowCapsule() {
+        guard let panel = panel else { return }
+        let screen = NSScreen.main ?? NSScreen.screens[0]
+        let pw = panel.frame.width
+        let ph = panel.frame.height
+        if let anchor = anchorFrameProvider?() {
+            let x = max(16, min(screen.frame.maxX - pw - 16, anchor.midX - pw / 2))
+            let y = max(24, anchor.minY - ph - 10)
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            let x = screen.frame.midX - pw / 2
+            let y = screen.visibleFrame.maxY - ph - 68
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+    }
+
+    private func buildPanel() {
+        let w: CGFloat = 392
+        let h: CGFloat = 196
+        let p = FloatingStepPanel(
             contentRect: NSRect(x: 0, y: 0, width: w, height: h),
-            styleMask: [.titled, .closable, .fullSizeContentView],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        win.title = "HeyDive 权限与接入配置"
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
-        win.appearance = NSAppearance(named: .darkAqua)
-        win.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.12, alpha: 0.98)
-        win.isReleasedWhenClosed = false
-        win.level = .floating
-        win.delegate = self
+        p.isMovableByWindowBackground = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.hidesOnDeactivate = false
+        p.isFloatingPanel = true
+        p.level = .statusBar
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.delegate = self
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.appearance = NSAppearance(named: .vibrantDark)
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 18
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
 
-        let title = NSTextField(labelWithString: "准备就绪后，HeyDive 将化为极简悬浮胶囊")
-        title.font = NSFont.systemFont(ofSize: 17, weight: .bold)
-        title.textColor = .white
-        title.frame = NSRect(x: 24, y: h - 52, width: w - 48, height: 24)
-        root.addSubview(title)
+        stepBadgeLabel = NSTextField(labelWithString: "")
+        stepBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        stepBadgeLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.82, blue: 0.98, alpha: 1)
+        stepBadgeLabel.frame = NSRect(x: 20, y: h - 34, width: w - 68, height: 16)
+        effect.addSubview(stepBadgeLabel)
 
-        let subtitle = NSTextField(labelWithString: "首次使用请确认以下系统授权与接入凭证；完成后日常使用不再展示此面板。")
-        subtitle.font = NSFont.systemFont(ofSize: 12, weight: .regular)
-        subtitle.textColor = NSColor.white.withAlphaComponent(0.62)
-        subtitle.frame = NSRect(x: 24, y: h - 74, width: w - 48, height: 18)
-        root.addSubview(subtitle)
+        closeBtn = ImmediateStepButton(frame: NSRect(x: w - 38, y: h - 38, width: 24, height: 24))
+        closeBtn.isBordered = false
+        let xCfg = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")?.withSymbolConfiguration(xCfg)
+        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.55)
+        closeBtn.target = self
+        closeBtn.action = #selector(onCloseClicked)
+        effect.addSubview(closeBtn)
 
-        // Card 1: Screen Recording (y: 330, h: 98)
-        let card1 = makeCard(frame: NSRect(x: 24, y: 330, width: w - 48, height: 98))
-        let c1Title = makeCardTitle("1. 屏幕录制与画面感知", y: 66)
-        screenBadge = makeBadge(x: 192, y: 67)
-        let c1Desc = makeCardDesc("让 AI 实时看见桌面并绘制穿透指引（画板自身对录屏隐身）", y: 44, width: 340)
-        let c1Btn = makeActionButton("前往设置", x: w - 48 - 96, y: 56, width: 82, action: #selector(onOpenScreenSettings))
-        card1.addSubview(c1Title)
-        card1.addSubview(screenBadge)
-        card1.addSubview(c1Desc)
-        card1.addSubview(c1Btn)
+        titleLabel = NSTextField(labelWithString: "")
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        titleLabel.textColor = .white
+        titleLabel.frame = NSRect(x: 20, y: h - 62, width: w - 40, height: 22)
+        effect.addSubview(titleLabel)
 
-        screenHelperRow = NSView(frame: NSRect(x: 14, y: 8, width: w - 76, height: 28))
-        let relaunchBtn = makeSubtleLinkButton("已勾选？点此立即重启生效", x: 0, width: 176, action: #selector(onRelaunchApp))
-        let rebindScreenBtn = makeSubtleLinkButton("开关已开仍无效？刷新重绑", x: 184, width: 176, action: #selector(onResetAndOpenScreen))
-        screenHelperRow.addSubview(relaunchBtn)
-        screenHelperRow.addSubview(rebindScreenBtn)
-        card1.addSubview(screenHelperRow)
-        root.addSubview(card1)
+        bodyLabel = NSTextField(wrappingLabelWithString: "")
+        bodyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        bodyLabel.textColor = NSColor.white.withAlphaComponent(0.68)
+        bodyLabel.frame = NSRect(x: 20, y: h - 114, width: w - 40, height: 46)
+        effect.addSubview(bodyLabel)
 
-        // Card 2: Accessibility (y: 232, h: 86)
-        let card2 = makeCard(frame: NSRect(x: 24, y: 232, width: w - 48, height: 86))
-        let c2Title = makeCardTitle("2. 辅助功能（键鼠协同）", y: 54)
-        axBadge = makeBadge(x: 196, y: 55)
-        let c2Desc = makeCardDesc("允许代劳点击与输入；你移动物理鼠标或按键时 AI 立即暂停礼让", y: 32, width: 345)
-        let c2Btn = makeActionButton("前往设置", x: w - 48 - 96, y: 44, width: 82, action: #selector(onOpenAXSettings))
-        let rebindAXBtn = makeSubtleLinkButton("开关已开仍无效？刷新重绑", x: 14, width: 176, action: #selector(onResetAndOpenAX))
-        rebindAXBtn.frame.origin.y = 6
-        card2.addSubview(c2Title)
-        card2.addSubview(axBadge)
-        card2.addSubview(c2Desc)
-        card2.addSubview(c2Btn)
-        card2.addSubview(rebindAXBtn)
-        root.addSubview(card2)
+        // Standard 1-Step Action Container
+        actionContainer = NSView(frame: NSRect(x: 20, y: 16, width: w - 40, height: 56))
+        primaryBtn = ImmediateStepButton(frame: NSRect(x: 0, y: 22, width: w - 40, height: 32))
+        primaryBtn.isBordered = false
+        primaryBtn.wantsLayer = true
+        primaryBtn.layer?.cornerRadius = 10
+        primaryBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.16, green: 0.76, blue: 0.46, alpha: 0.95).cgColor
+        primaryBtn.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        primaryBtn.contentTintColor = .white
+        primaryBtn.target = self
+        primaryBtn.action = #selector(onPrimaryAction)
+        actionContainer.addSubview(primaryBtn)
 
-        // Card 3: Microphone (y: 152, h: 68)
-        let card3 = makeCard(frame: NSRect(x: 24, y: 152, width: w - 48, height: 68))
-        let c3Title = makeCardTitle("3. 麦克风（实时语音）", y: 38)
-        micBadge = makeBadge(x: 186, y: 39)
-        let c3Desc = makeCardDesc("支持直接开口语音对话，通话中可随时在悬浮胶囊一键静音", y: 14, width: 345)
-        let c3Btn = makeActionButton("授权麦克风", x: w - 48 - 96, y: 20, width: 82, action: #selector(onGrantMic))
-        card3.addSubview(c3Title)
-        card3.addSubview(micBadge)
-        card3.addSubview(c3Desc)
-        card3.addSubview(c3Btn)
-        root.addSubview(card3)
+        secondaryBtn = ImmediateStepButton(frame: NSRect(x: 0, y: 0, width: w - 40, height: 18))
+        secondaryBtn.isBordered = false
+        secondaryBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        secondaryBtn.contentTintColor = NSColor.white.withAlphaComponent(0.55)
+        secondaryBtn.target = self
+        secondaryBtn.action = #selector(onSecondaryAction)
+        actionContainer.addSubview(secondaryBtn)
+        effect.addSubview(actionContainer)
 
-        // Card 4: Service Credentials (y: 62, h: 78)
-        let card4 = makeCard(frame: NSRect(x: 24, y: 62, width: w - 48, height: 78))
-        let c4Title = makeCardTitle("4. 服务接入凭证", y: 48)
-        credBadge = makeBadge(x: 144, y: 49)
-        card4.addSubview(c4Title)
-        card4.addSubview(credBadge)
-
-        credSummaryView = NSView(frame: NSRect(x: 14, y: 10, width: w - 76, height: 32))
-        credHostLabel = NSTextField(labelWithString: "")
-        credHostLabel.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        credHostLabel.textColor = NSColor.white.withAlphaComponent(0.72)
-        credHostLabel.frame = NSRect(x: 0, y: 6, width: 330, height: 18)
-        let editCredBtn = makeActionButton("修改凭证", x: w - 76 - 82, y: 2, width: 82, action: #selector(onToggleEditCred))
-        credSummaryView.addSubview(credHostLabel)
-        credSummaryView.addSubview(editCredBtn)
-        card4.addSubview(credSummaryView)
-
-        credEditView = NSView(frame: NSRect(x: 14, y: 10, width: w - 76, height: 32))
-        urlField = NSTextField(frame: NSRect(x: 0, y: 4, width: 176, height: 24))
-        urlField.placeholderString = "https://heyroute.cn"
+        // Credentials Container (hidden unless needed)
+        credContainer = NSView(frame: NSRect(x: 20, y: 14, width: w - 40, height: 70))
+        urlField = NSTextField(frame: NSRect(x: 0, y: 40, width: w - 40, height: 24))
+        urlField.placeholderString = "网关地址 (如 https://heyroute.cn)"
         urlField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        keyField = NSSecureTextField(frame: NSRect(x: 182, y: 4, width: 180, height: 24))
+        credContainer.addSubview(urlField)
+
+        keyField = NSSecureTextField(frame: NSRect(x: 0, y: 8, width: w - 122, height: 24))
         keyField.placeholderString = "API Key (sk-...)"
         keyField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        let saveCredBtn = makeActionButton("保存", x: w - 76 - 72, y: 2, width: 72, action: #selector(onSaveCred))
-        credEditView.addSubview(urlField)
-        credEditView.addSubview(keyField)
-        credEditView.addSubview(saveCredBtn)
-        card4.addSubview(credEditView)
-        root.addSubview(card4)
+        credContainer.addSubview(keyField)
 
-        // Bottom Footer
-        footerHint = NSTextField(labelWithString: "")
-        footerHint.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        footerHint.textColor = NSColor.white.withAlphaComponent(0.68)
-        footerHint.frame = NSRect(x: 24, y: 20, width: 300, height: 18)
-        root.addSubview(footerHint)
+        saveCredBtn = ImmediateStepButton(frame: NSRect(x: w - 114, y: 7, width: 74, height: 26))
+        saveCredBtn.bezelStyle = .rounded
+        saveCredBtn.title = "保存"
+        saveCredBtn.target = self
+        saveCredBtn.action = #selector(onSaveCredentials)
+        credContainer.addSubview(saveCredBtn)
+        effect.addSubview(credContainer)
 
-        finishBtn = NSButton(title: "进入极简胶囊", target: self, action: #selector(onFinish))
-        finishBtn.bezelStyle = .rounded
-        finishBtn.keyEquivalent = "\r"
-        finishBtn.frame = NSRect(x: w - 24 - 156, y: 14, width: 156, height: 32)
-        root.addSubview(finishBtn)
-
-        win.contentView = root
-        self.window = win
+        p.contentView = effect
+        self.panel = p
     }
 
-    private func makeCard(frame: NSRect) -> NSView {
-        let v = NSView(frame: frame)
-        v.wantsLayer = true
-        v.layer?.cornerRadius = 12
-        v.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.055).cgColor
-        v.layer?.borderWidth = 1
-        v.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        return v
-    }
-
-    private func makeCardTitle(_ text: String, y: CGFloat) -> NSTextField {
-        let lbl = NSTextField(labelWithString: text)
-        lbl.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        lbl.textColor = .white
-        lbl.frame = NSRect(x: 14, y: y, width: 185, height: 18)
-        return lbl
-    }
-
-    private func makeCardDesc(_ text: String, y: CGFloat, width: CGFloat) -> NSTextField {
-        let lbl = NSTextField(labelWithString: text)
-        lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-        lbl.textColor = NSColor.white.withAlphaComponent(0.58)
-        lbl.frame = NSRect(x: 14, y: y, width: width, height: 16)
-        return lbl
-    }
-
-    private func makeBadge(x: CGFloat, y: CGFloat) -> NSTextField {
-        let lbl = NSTextField(labelWithString: "")
-        lbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        lbl.frame = NSRect(x: x, y: y, width: 110, height: 16)
-        return lbl
-    }
-
-    private func makeActionButton(_ title: String, x: CGFloat, y: CGFloat, width: CGFloat, action: Selector) -> NSButton {
-        let btn = NSButton(title: title, target: self, action: action)
-        btn.bezelStyle = .rounded
-        btn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        btn.frame = NSRect(x: x, y: y, width: width, height: 26)
-        return btn
-    }
-
-    private func makeSubtleLinkButton(_ title: String, x: CGFloat, width: CGFloat, action: Selector) -> NSButton {
-        let btn = NSButton(title: title, target: self, action: action)
-        btn.isBordered = false
-        btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        btn.contentTintColor = NSColor(calibratedRed: 0.45, green: 0.78, blue: 0.99, alpha: 0.95)
-        btn.alignment = .left
-        btn.frame = NSRect(x: x, y: 4, width: width, height: 20)
-        return btn
+    private func setPrimaryButtonTitle(_ text: String, green: Bool = true) {
+        let color = green
+            ? NSColor(calibratedRed: 0.16, green: 0.76, blue: 0.46, alpha: 0.95)
+            : NSColor(calibratedRed: 0.22, green: 0.56, blue: 0.96, alpha: 0.95)
+        primaryBtn.layer?.backgroundColor = color.cgColor
+        let attr = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+        )
+        primaryBtn.attributedTitle = attr
     }
 
     private func syncCredentialFields() {
@@ -264,171 +246,220 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         keyField?.stringValue = HeyDiveConfigStore.loadAPIKey()
     }
 
-    public func refreshStates() {
-        let hasScreen = CGPreflightScreenCaptureAccess() || (isScreenCaptureVerified?() ?? false)
-        let hasAX = MacInputEngine.isAccessibilityTrusted(prompt: false)
-        let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
-        let hasMic = (micAuth == .authorized)
-        let savedEndpoint = HeyDiveConfigStore.loadEndpoint()
+    private func tickPermissionCheck() {
+        guard !isAutoClosing else { return }
+        evaluateAndRenderStep()
+    }
+
+    private func evaluateAndRenderStep() {
         let hasKey = !HeyDiveConfigStore.loadAPIKey().isEmpty
+        let hasScreen = HeyDivePermissionManager.hasScreenPermission(verifiedInSession: isScreenCaptureVerified?() ?? false)
+        let hasAX = HeyDivePermissionManager.hasAccessibilityPermission()
+        let skippedAX = HeyDivePermissionManager.didUserSkipAccessibility()
 
-        let green = NSColor(calibratedRed: 0.24, green: 0.86, blue: 0.54, alpha: 1.0)
-        let amber = NSColor(calibratedRed: 0.98, green: 0.74, blue: 0.24, alpha: 1.0)
-
-        screenBadge?.stringValue = hasScreen ? "✓ 已开启" : "● 待开启"
-        screenBadge?.textColor = hasScreen ? green : amber
-        screenHelperRow?.isHidden = hasScreen
-
-        axBadge?.stringValue = hasAX ? "✓ 已开启" : "● 待开启"
-        axBadge?.textColor = hasAX ? green : amber
-
-        switch micAuth {
-        case .authorized:
-            micBadge?.stringValue = "✓ 已开启"
-            micBadge?.textColor = green
-        case .denied, .restricted:
-            micBadge?.stringValue = "● 已关闭 (可选)"
-            micBadge?.textColor = amber
-        default:
-            micBadge?.stringValue = "● 待授权"
-            micBadge?.textColor = amber
+        if forceCredentialsMode || !hasKey {
+            renderStep(.credentials)
+            return
         }
 
-        credBadge?.stringValue = hasKey ? "✓ 已配置" : "● 待填入令牌"
-        credBadge?.textColor = hasKey ? green : amber
-        credHostLabel?.stringValue = "当前线路: \(savedEndpoint) · 密钥已安全存储 (0600)"
+        if !hasScreen {
+            renderStep(.screenRecording)
+            return
+        }
 
-        let showEdit = isEditingCredentials || !hasKey
-        credSummaryView?.isHidden = showEdit
-        credEditView?.isHidden = !showEdit
+        if !hasAX && (!skippedAX || manualInspectionMode) {
+            renderStep(.accessibility)
+            return
+        }
 
-        if hasScreen && hasAX && hasKey {
-            footerHint?.stringValue = hasMic ? "✓ 全部权限与凭证已就绪" : "✓ 核心权限已就绪（麦克风可按需开启）"
-            footerHint?.textColor = green
-            finishBtn?.title = connectOnFinish ? "完成并开始会话" : "进入极简胶囊"
-        } else if !hasKey {
-            footerHint?.stringValue = "请保存接入线路与 API Key"
-            footerHint?.textColor = amber
-            finishBtn?.title = "稍后配置，先看胶囊"
-        } else if !hasScreen {
-            footerHint?.stringValue = "开启「屏幕录制」并重启生效后即可开始会话"
-            footerHint?.textColor = amber
-            finishBtn?.title = "进入极简胶囊"
+        // All required permissions are granted!
+        if manualInspectionMode {
+            renderStep(.statusOverview)
         } else {
-            footerHint?.stringValue = "建议开启「辅助功能」以启用键鼠代劳协同"
-            footerHint?.textColor = amber
-            finishBtn?.title = connectOnFinish ? "仅画板语音开始" : "进入极简胶囊"
+            triggerAutoCompleteAndDismiss()
         }
     }
 
-    private func openPrivacyPane(_ anchor: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
-            NSWorkspace.shared.open(url)
-        }
-    }
+    private func renderStep(_ step: ActiveStep) {
+        currentStep = step
+        switch step {
+        case .credentials:
+            credContainer.isHidden = false
+            actionContainer.isHidden = true
+            stepBadgeLabel.stringValue = "接入设置"
+            stepBadgeLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.82, blue: 0.98, alpha: 1)
+            titleLabel.stringValue = "配置线路地址与 API Key"
+            bodyLabel.stringValue = "密钥将以 0600 权限安全存储在本地，日常极简胶囊中不再外露。"
 
-    private func resetTCC(service: String) {
-        HeyDiveLogger.info("permission.tcc_reset", fields: ["service": service])
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        proc.arguments = ["reset", service, HeyDiveConfigStore.bundleIdentifier]
-        try? proc.run()
-        proc.waitUntilExit()
-    }
-
-    @objc private func onOpenScreenSettings() {
-        HeyDiveLogger.info("permission.request_screen")
-        _ = CGRequestScreenCaptureAccess()
-        openPrivacyPane("Privacy_ScreenCapture")
-        refreshStates()
-    }
-
-    @objc private func onResetAndOpenScreen() {
-        resetTCC(service: "ScreenCapture")
-        _ = CGRequestScreenCaptureAccess()
-        openPrivacyPane("Privacy_ScreenCapture")
-        refreshStates()
-    }
-
-    @objc private func onRelaunchApp() {
-        let bundlePath = Bundle.main.bundleURL.path
-        let targetApp = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/HeyDive.app"
-        HeyDiveLogger.info("app.relaunch_for_screen_permission", fields: ["path": targetApp])
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", "sleep 0.35 && /usr/bin/open \"\(targetApp)\""]
-        try? proc.run()
-        NSApp.terminate(nil)
-    }
-
-    @objc private func onOpenAXSettings() {
-        HeyDiveLogger.info("permission.request_accessibility")
-        _ = MacInputEngine.isAccessibilityTrusted(prompt: true)
-        openPrivacyPane("Privacy_Accessibility")
-        refreshStates()
-    }
-
-    @objc private func onResetAndOpenAX() {
-        resetTCC(service: "Accessibility")
-        _ = MacInputEngine.isAccessibilityTrusted(prompt: true)
-        openPrivacyPane("Privacy_Accessibility")
-        refreshStates()
-    }
-
-    @objc private func onGrantMic() {
-        let st = AVCaptureDevice.authorizationStatus(for: .audio)
-        HeyDiveLogger.info("permission.request_microphone", fields: ["current_status": st.rawValue])
-        if st == .notDetermined {
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                DispatchQueue.main.async {
-                    self?.refreshStates()
-                }
+        case .screenRecording:
+            credContainer.isHidden = true
+            actionContainer.isHidden = false
+            stepBadgeLabel.stringValue = "首次授权 · 第 1 步（共 2 步）"
+            stepBadgeLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.82, blue: 0.98, alpha: 1)
+            titleLabel.stringValue = "开启屏幕录制权限"
+            if waitingForScreenToggle {
+                bodyLabel.stringValue = "请在系统设置中打开 HeyDive 开关。若系统提示「退出并重新打开」直接点确认，或打开开关后点下方按钮生效："
+                setPrimaryButtonTitle("我已打开开关，立即重启生效", green: false)
+                secondaryBtn.title = "未看到设置窗口？点此打开屏幕录制设置"
+            } else {
+                bodyLabel.stringValue = "让 HeyDive 实时看见桌面并在透明穿透画板上绘制引导（旧版本残留权限已自动清理，只需勾选一次）。"
+                setPrimaryButtonTitle("一键请求屏幕录制授权", green: true)
+                secondaryBtn.title = "稍后再说"
             }
-        } else {
-            openPrivacyPane("Privacy_Microphone")
+
+        case .accessibility:
+            credContainer.isHidden = true
+            actionContainer.isHidden = false
+            stepBadgeLabel.stringValue = "首次授权 · 第 2 步（共 2 步）"
+            stepBadgeLabel.textColor = NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1)
+            titleLabel.stringValue = "开启辅助功能（键鼠协同）"
+            if waitingForAXToggle {
+                bodyLabel.stringValue = "请在「辅助功能」中打开 HeyDive 开关——开启瞬间本窗口将自动消失，无需返回点击。"
+                setPrimaryButtonTitle("打开辅助功能设置页", green: false)
+                secondaryBtn.title = "仅使用语音与画板，跳过键鼠控制"
+            } else {
+                bodyLabel.stringValue = "允许代劳点击与输入；当你移动物理鼠标或敲击键盘时 AI 会立即暂停礼让。"
+                setPrimaryButtonTitle("一键请求辅助功能授权", green: true)
+                secondaryBtn.title = "仅使用语音与画板，跳过键鼠控制"
+            }
+
+        case .statusOverview:
+            credContainer.isHidden = true
+            actionContainer.isHidden = false
+            let micOK = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+            stepBadgeLabel.stringValue = "✓ 系统权限状态正常"
+            stepBadgeLabel.textColor = NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1)
+            titleLabel.stringValue = "所有核心权限均已就绪"
+            bodyLabel.stringValue = "屏幕录制：已开启 ✓   辅助功能：已开启 ✓   麦克风：\(micOK ? "已开启 ✓" : "首次通话时自动询问")"
+            setPrimaryButtonTitle("完成并收起", green: true)
+            secondaryBtn.title = "修改接入线路与 API Key…"
         }
     }
 
-    @objc private func onToggleEditCred() {
-        syncCredentialFields()
-        isEditingCredentials = true
-        refreshStates()
-        window?.makeFirstResponder(keyField)
+    private func triggerAutoCompleteAndDismiss() {
+        guard !isAutoClosing else { return }
+        isAutoClosing = true
+        stopPolling()
+
+        UserDefaults.standard.set(true, forKey: "heydive_onboarding_completed")
+        HeyDivePermissionManager.requestMicrophoneIfNeeded()
+
+        credContainer.isHidden = true
+        actionContainer.isHidden = true
+        stepBadgeLabel.stringValue = "✓ 授权全部完成"
+        stepBadgeLabel.textColor = NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1)
+        titleLabel.stringValue = "已就绪，正在进入极简胶囊…"
+        bodyLabel.stringValue = "后续启动将直接运行顶部极简胶囊，不再弹出此卡片。"
+
+        let shouldConnect = connectOnFinish
+        connectOnFinish = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
+            self?.close()
+            self?.onComplete?(shouldConnect)
+        }
     }
 
-    @objc private func onSaveCred() {
+    // MARK: - Button Handlers
+
+    @objc private func onCloseClicked() {
+        connectOnFinish = false
+        close()
+    }
+
+    @objc private func onSaveCredentials() {
         let ep = HeyDiveConfigStore.normalizeEndpoint(urlField.stringValue)
         let key = HeyDiveConfigStore.normalizeKey(keyField.stringValue)
         urlField.stringValue = ep
         keyField.stringValue = key
         guard !key.isEmpty else {
-            window?.makeFirstResponder(keyField)
+            panel?.makeFirstResponder(keyField)
             return
         }
         HeyDiveConfigStore.save(endpoint: ep, apiKey: key)
         HeyDiveLogger.info("config.saved", fields: ["endpoint": ep])
-        isEditingCredentials = false
-        refreshStates()
+        forceCredentialsMode = false
+        panel?.allowKeyFocus = false
+        NSApp.setActivationPolicy(.accessory)
+        evaluateAndRenderStep()
     }
 
-    @objc private func onFinish() {
-        if isEditingCredentials {
-            let key = HeyDiveConfigStore.normalizeKey(keyField.stringValue)
-            if !key.isEmpty {
-                let ep = HeyDiveConfigStore.normalizeEndpoint(urlField.stringValue)
-                HeyDiveConfigStore.save(endpoint: ep, apiKey: key)
-                HeyDiveLogger.info("config.saved", fields: ["endpoint": ep])
-                isEditingCredentials = false
+    @objc private func onPrimaryAction() {
+        guard let step = currentStep else { return }
+        switch step {
+        case .credentials:
+            onSaveCredentials()
+
+        case .screenRecording:
+            if waitingForScreenToggle {
+                relaunchAppForScreenPermission()
+            } else {
+                waitingForScreenToggle = true
+                HeyDivePermissionManager.triggerScreenPermissionAction()
+                renderStep(.screenRecording)
             }
+
+        case .accessibility:
+            waitingForAXToggle = true
+            HeyDivePermissionManager.triggerAccessibilityPermissionAction()
+            renderStep(.accessibility)
+
+        case .statusOverview:
+            let shouldConnect = connectOnFinish
+            connectOnFinish = false
+            close()
+            onComplete?(shouldConnect)
         }
-        let hasReadyCore = !HeyDiveConfigStore.loadAPIKey().isEmpty
-            && (CGPreflightScreenCaptureAccess() || (isScreenCaptureVerified?() ?? false))
-        if hasReadyCore {
-            UserDefaults.standard.set(true, forKey: "heydive_onboarding_completed")
-        }
-        let shouldConnect = connectOnFinish && hasReadyCore
-        connectOnFinish = false
-        close()
-        onComplete?(shouldConnect)
     }
+
+    @objc private func onSecondaryAction() {
+        guard let step = currentStep else { return }
+        switch step {
+        case .credentials:
+            close()
+
+        case .screenRecording:
+            if waitingForScreenToggle {
+                HeyDivePermissionManager.openPrivacyPane("Privacy_ScreenCapture")
+            } else {
+                connectOnFinish = false
+                close()
+            }
+
+        case .accessibility:
+            HeyDivePermissionManager.markUserSkippedAccessibility()
+            manualInspectionMode = false
+            triggerAutoCompleteAndDismiss()
+
+        case .statusOverview:
+            manualInspectionMode = false
+            forceCredentialsMode = true
+            syncCredentialFields()
+            NSApp.setActivationPolicy(.regular)
+            panel?.allowKeyFocus = true
+            panel?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            renderStep(.credentials)
+        }
+    }
+
+    private func relaunchAppForScreenPermission() {
+        let bundlePath = Bundle.main.bundleURL.path
+        let targetApp = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/HeyDive.app"
+        HeyDiveLogger.info("app.relaunch_for_screen_permission", fields: ["path": targetApp])
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "sleep 0.25 && /usr/bin/open \"\(targetApp)\""]
+        try? proc.run()
+        NSApp.terminate(nil)
+    }
+}
+
+private final class FloatingStepPanel: NSPanel {
+    var allowKeyFocus = false
+    override var canBecomeKey: Bool { allowKeyFocus }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class ImmediateStepButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }

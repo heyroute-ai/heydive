@@ -3,13 +3,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACOS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-OUT_APP="${MACOS_ROOT}/dist/HeyDive.app"
+DIST_DIR="${MACOS_ROOT}/dist"
+EXPLICIT_OUT=""
 VERIFY_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out)
-      OUT_APP="$2"
+      EXPLICIT_OUT="$2"
       shift 2
       ;;
     --verify-only)
@@ -38,7 +39,25 @@ if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
-echo "[HeyDive] Packaging application bundle at ${OUT_APP}..."
+# Stage inside a non-Spotlight temporary directory by default so macOS LaunchServices
+# and System Settings -> Privacy & Security NEVER index a duplicate HeyDive.app in dist/.
+STAGE_TMP=""
+if [[ -n "${EXPLICIT_OUT}" ]]; then
+  OUT_APP="${EXPLICIT_OUT}"
+else
+  STAGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/heydive-stage.XXXXXX")"
+  OUT_APP="${STAGE_TMP}/HeyDive.app"
+fi
+
+cleanup_stage() {
+  if [[ -n "${STAGE_TMP}" && -d "${STAGE_TMP}" ]]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "${OUT_APP}" 2>/dev/null || true
+    rm -rf "${STAGE_TMP}"
+  fi
+}
+trap cleanup_stage EXIT
+
+echo "[HeyDive] Packaging application bundle..."
 rm -rf "${OUT_APP}"
 mkdir -p "${OUT_APP}/Contents/MacOS" "${OUT_APP}/Contents/Resources"
 cp "${BIN_PATH}" "${OUT_APP}/Contents/MacOS/HeyDive"
@@ -60,9 +79,9 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.1</string>
+  <string>0.2.2</string>
   <key>CFBundleVersion</key>
-  <string>201</string>
+  <string>202</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -78,5 +97,21 @@ cat > "${OUT_APP}/Contents/Info.plist" <<'PLIST'
 PLIST
 
 xattr -cr "${OUT_APP}" 2>/dev/null || true
-codesign --force --deep --identifier "ai.heyroute.heydive" --sign - "${OUT_APP}"
-echo "[HeyDive] Built and signed ${OUT_APP}"
+SIGN_ID="${HEYDIVE_CODESIGN_IDENTITY:--}"
+codesign --force --deep --identifier "ai.heyroute.heydive" --sign "${SIGN_ID}" "${OUT_APP}"
+
+if [[ -z "${EXPLICIT_OUT}" ]]; then
+  mkdir -p "${DIST_DIR}"
+  # Remove any stale unzipped HeyDive.app inside dist/ to prevent duplicate LaunchServices entries
+  if [[ -d "${DIST_DIR}/HeyDive.app" ]]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "${DIST_DIR}/HeyDive.app" 2>/dev/null || true
+    rm -rf "${DIST_DIR}/HeyDive.app"
+  fi
+  rm -f "${DIST_DIR}/HeyDive-macos-arm64.zip" "${DIST_DIR}/SHA256SUMS.txt"
+  ditto -c -k --sequesterRsrc --keepParent "${OUT_APP}" "${DIST_DIR}/HeyDive-macos-arm64.zip"
+  (cd "${DIST_DIR}" && shasum -a 256 HeyDive-macos-arm64.zip > SHA256SUMS.txt)
+  echo "[HeyDive] Packaged release archive at ${DIST_DIR}/HeyDive-macos-arm64.zip"
+  cat "${DIST_DIR}/SHA256SUMS.txt"
+else
+  echo "[HeyDive] Built and signed ${OUT_APP}"
+fi

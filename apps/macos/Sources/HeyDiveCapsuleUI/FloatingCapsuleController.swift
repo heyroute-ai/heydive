@@ -93,6 +93,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        HeyDivePermissionManager.reconcileOnLaunch()
         setupMainMenu()
 
         let screen = NSScreen.main ?? NSScreen.screens[0]
@@ -118,6 +119,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         wizardWindow = OnboardingWizardWindow()
+        wizardWindow.anchorFrameProvider = { [weak self] in
+            self?.capsulePanel?.frame
+        }
         wizardWindow.isScreenCaptureVerified = { [weak self] in
             self?.screenCaptureVerified ?? false
         }
@@ -146,7 +150,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
         let forceWizard = CommandLine.arguments.contains("--request-permissions")
             || CommandLine.arguments.contains("--onboarding")
-        if forceWizard || OnboardingWizardWindow.needsInitialOnboarding(screenCaptureVerified: screenCaptureVerified) {
+        if forceWizard || HeyDivePermissionManager.needsPermissionGuide(screenVerified: screenCaptureVerified) {
             wizardWindow.present(connectAfterFinish: CommandLine.arguments.contains("--autoconnect"))
         } else if CommandLine.arguments.contains("--autoconnect") {
             scheduleAutoConnect(retriesRemaining: 12)
@@ -244,6 +248,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             UserDefaults.standard.set(origin.x, forKey: "heydive_pill_x")
             UserDefaults.standard.set(origin.y, forKey: "heydive_pill_y")
             self.repositionPromptDrawer()
+            self.wizardWindow?.repositionIfVisible()
         }
 
         let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
@@ -586,11 +591,11 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func onOpenWizardMenu() {
-        wizardWindow.present(connectAfterFinish: false, forceEditCredentials: false)
+        wizardWindow.present(connectAfterFinish: false, forceEditCredentials: false, manualInspection: true)
     }
 
     @objc private func onOpenCredentialsMenu() {
-        wizardWindow.present(connectAfterFinish: false, forceEditCredentials: true)
+        wizardWindow.present(connectAfterFinish: false, forceEditCredentials: true, manualInspection: false)
     }
 
     @objc private func onOpenLogsMenu() {
