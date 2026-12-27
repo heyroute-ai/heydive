@@ -384,7 +384,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
               reasoning_effort: cfg.effort || "low",
               timing: { sleep_mode: "relative", client_monotonic: true, client_action_freshness: true }
             },
-            context: `You are HeyDive controlling a macOS desktop (${canvas.width}x${canvas.height}). Use pen, box, line, and text1 overlays for visual guidance and concise callouts, and respond in Chinese when the user speaks or types Chinese.`
+            context: `You are HeyDive controlling a macOS desktop (${canvas.width}x${canvas.height}). Keep screen text1 callouts concise (short 1-line labels under 16 words) and clear or replace annotations between steps. Respond in Chinese when the user speaks or types Chinese.`
           },
           transport: { type: "webrtc", dcid: 0, sdp: pc.localDescription.sdp }
         });
@@ -426,10 +426,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
               });
               if (r.ok) {
                 const j = await r.json();
-                const delta = (j && j.billed_delta_seconds) || 0;
                 const total = (j && j.total_billed_seconds) || lastTotalBilledSec;
+                const observedDelta = (j && j.billed_delta_seconds) || Math.max(0, total - lastTotalBilledSec);
                 lastTotalBilledSec = total;
-                post("heartbeat", { sessionId: activeSessionId, deltaSec: delta, totalBilledSec: total, statusCode: r.status });
+                post("heartbeat", { sessionId: activeSessionId, deltaSec: observedDelta, totalBilledSec: total, statusCode: r.status });
               } else {
                 post("heartbeat", { sessionId: activeSessionId, deltaSec: 0, totalBilledSec: lastTotalBilledSec, statusCode: r.status });
               }

@@ -349,20 +349,18 @@ public final class MacInputEngine {
                 }
             } else if tool == "bg" {
                 if !strokePts.isEmpty {
-                    overlay.bgStrokes.append(OverlayStroke(points: strokePts, color: color, lineWidth: max(18, min(160, width)), isHighlighter: true))
-                    overlay.needsDisplay = true
+                    overlay.addStroke(OverlayStroke(points: strokePts, color: color, lineWidth: max(18, min(140, width)), isHighlighter: true))
                 }
             } else if !strokePts.isEmpty {
                 let penWidth: CGFloat = {
                     switch tool {
-                    case "pen3": return 3.5
-                    case "pen5": return 5.5
-                    case "pen7": return 8.0
-                    default: return max(3, min(24, width))
+                    case "pen3": return 3.2
+                    case "pen5": return 5.0
+                    case "pen7": return 7.2
+                    default: return max(2.8, min(18, width))
                     }
                 }()
-                overlay.penStrokes.append(OverlayStroke(points: strokePts, color: color, lineWidth: penWidth, isHighlighter: false))
-                overlay.needsDisplay = true
+                overlay.addStroke(OverlayStroke(points: strokePts, color: color, lineWidth: penWidth, isHighlighter: false))
             }
             return true
         default:
@@ -468,7 +466,10 @@ public final class MacInputEngine {
                 usleep(12_000)
             }
             if let overlay = overlay {
-                DispatchQueue.main.async { overlay.showClickRipple(at: pt) }
+                DispatchQueue.main.async {
+                    overlay.fadeOutForDesktopAction()
+                    overlay.showClickRipple(at: pt)
+                }
             }
             for i in 1...clicks {
                 postMouse(downType, at: pt, button: btn, clicks: i, flags: fl)
@@ -519,6 +520,9 @@ public final class MacInputEngine {
         }
 
         if ctype == "computer.scroll" {
+            if let overlay = overlay {
+                DispatchQueue.main.async { overlay.fadeOutForDesktopAction() }
+            }
             if let pt = extractXY(cmd, vw: vw, vh: vh) {
                 CGWarpMouseCursorPosition(pt)
                 postMouse(.mouseMoved, at: pt)
@@ -538,6 +542,9 @@ public final class MacInputEngine {
         }
 
         if ctype == "computer.press" || ctype == "computer.hotkey" || ctype == "computer.key" {
+            if let overlay = overlay {
+                DispatchQueue.main.async { overlay.fadeOutForDesktopAction() }
+            }
             let rawKey = (cmd["name"] as? String) ?? (cmd["key"] as? String) ?? (cmd["character"] as? String) ?? (cmd["hotkey"] as? String) ?? ""
             let key = rawKey.lowercased()
             let extraMods = (cmd["modifiers"] as? [String]) ?? []
@@ -564,6 +571,9 @@ public final class MacInputEngine {
         }
 
         if ctype == "computer.launch" {
+            if let overlay = overlay {
+                DispatchQueue.main.async { overlay.fadeOutForDesktopAction() }
+            }
             let app = ((cmd["app"] as? String) ?? (cmd["name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
             if !app.isEmpty {
                 let proc = Process()

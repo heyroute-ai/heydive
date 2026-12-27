@@ -6,6 +6,7 @@ import HeyDiveCore
 import HeyDiveInputEngine
 import HeyDiveMediaTransport
 import HeyDiveOverlayKit
+import QuartzCore
 import ScreenCaptureKit
 
 public final class FloatingGlassPanel: NSPanel {
@@ -72,8 +73,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private var promptField: NSTextField!
 
     private var sessionTimer: Timer?
-    private var sessionStartDate: Date?
-    private var toastRevertWorkItem: DispatchWorkItem?
+    private var sessionStartUptime: TimeInterval?
+    private var toastUntilUptime: TimeInterval = 0
+    private var toastGeneration: UInt64 = 0
 
     private var isConnected = false
     private var isConnecting = false
@@ -400,49 +402,84 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshRestingStatusDisplay() {
         if isConnected {
-            statusDotView.layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.54, alpha: 1).cgColor
-            if let start = sessionStartDate {
-                let elapsed = max(0, Int(Date().timeIntervalSince(start)))
+            let green = NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.54, alpha: 1)
+            statusDotView.layer?.backgroundColor = green.cgColor
+            setDotBreathing(enabled: true, color: green)
+            if let start = sessionStartUptime {
+                let elapsed = max(0, Int(ProcessInfo.processInfo.systemUptime - start))
                 statusLabel.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
             } else {
-                statusLabel.stringValue = "通话中"
+                statusLabel.stringValue = "00:00"
             }
         } else if isConnecting {
-            statusDotView.layer?.backgroundColor = NSColor(calibratedRed: 0.25, green: 0.76, blue: 0.98, alpha: 1).cgColor
+            let cyan = NSColor(calibratedRed: 0.25, green: 0.76, blue: 0.98, alpha: 1)
+            statusDotView.layer?.backgroundColor = cyan.cgColor
+            setDotBreathing(enabled: true, color: cyan)
             statusLabel.stringValue = "连接中…"
         } else {
+            setDotBreathing(enabled: false, color: .white)
             statusDotView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
             statusLabel.stringValue = "HeyDive"
         }
     }
 
-    private func showTemporaryStatus(_ text: String, dotColor: NSColor, duration: TimeInterval = 2.2) {
-        toastRevertWorkItem?.cancel()
+    private func setDotBreathing(enabled: Bool, color: NSColor) {
+        guard let layer = statusDotView.layer else { return }
+        if enabled {
+            layer.shadowColor = color.cgColor
+            layer.shadowRadius = 5
+            layer.shadowOpacity = 0.85
+            layer.shadowOffset = .zero
+            if layer.animation(forKey: "heydive_breathe") == nil {
+                let anim = CABasicAnimation(keyPath: "opacity")
+                anim.fromValue = 1.0
+                anim.toValue = 0.42
+                anim.duration = 1.15
+                anim.autoreverses = true
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(anim, forKey: "heydive_breathe")
+            }
+        } else {
+            layer.removeAnimation(forKey: "heydive_breathe")
+            layer.shadowOpacity = 0
+            layer.opacity = 1.0
+        }
+    }
+
+    private func showTemporaryStatus(_ text: String, dotColor: NSColor, duration: TimeInterval = 1.6) {
+        toastGeneration &+= 1
+        let gen = toastGeneration
+        toastUntilUptime = ProcessInfo.processInfo.systemUptime + duration
         statusDotView.layer?.backgroundColor = dotColor.cgColor
         statusLabel.stringValue = text
-        let work = DispatchWorkItem { [weak self] in
-            self?.refreshRestingStatusDisplay()
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) { [weak self] in
+            guard let self = self, self.toastGeneration == gen else { return }
+            self.toastUntilUptime = 0
+            self.refreshRestingStatusDisplay()
         }
-        toastRevertWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     private func startSessionTimer() {
-        sessionStartDate = Date()
+        if sessionStartUptime == nil {
+            sessionStartUptime = ProcessInfo.processInfo.systemUptime
+        }
         sessionTimer?.invalidate()
-        sessionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.toastRevertWorkItem == nil || self.toastRevertWorkItem?.isCancelled == true else {
-                return
-            }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard ProcessInfo.processInfo.systemUptime >= self.toastUntilUptime else { return }
             self.refreshRestingStatusDisplay()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        sessionTimer = timer
+        toastUntilUptime = 0
         refreshRestingStatusDisplay()
     }
 
     private func stopSessionTimer() {
         sessionTimer?.invalidate()
         sessionTimer = nil
-        sessionStartDate = nil
+        sessionStartUptime = nil
     }
 
     // MARK: - Actions & Menu
@@ -635,8 +672,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         isConnecting = true
-        toastRevertWorkItem?.cancel()
-        toastRevertWorkItem = nil
+        toastUntilUptime = 0
         updateCallControlsVisual()
         refreshRestingStatusDisplay()
 
@@ -678,7 +714,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func emergencyStop(reason: String = "manual") {
-        let elapsed = sessionStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
+        let elapsed = sessionStartUptime.map { max(0, Int(ProcessInfo.processInfo.systemUptime - $0)) } ?? 0
         HeyDiveLogger.info("session.stopping", fields: [
             "reason": reason,
             "session_id": activeSessionId,
@@ -686,7 +722,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             "last_total_billed_sec": lastTotalBilledSec
         ])
         inputEngine.releaseAll()
-        overlayPanel.canvas.clearAll()
+        overlayPanel.canvas.clearImmediately()
         stopSessionTimer()
         Task { await capturer.stopCapture() }
 
