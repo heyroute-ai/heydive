@@ -3,6 +3,9 @@ import Foundation
 import HeyDiveCapsuleUI
 import HeyDiveCore
 
+if CommandLine.arguments.contains("--probe-screen") {
+    HeyDivePermissionManager.runScreenProbeAndExit()
+}
 if CommandLine.arguments.contains("--doctor") {
     HeyDiveConfigStore.runDoctorAndExit()
 }

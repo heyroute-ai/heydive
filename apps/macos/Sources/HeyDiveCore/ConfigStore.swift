@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 
 public enum HeyDiveConfigStore {
-    public static let version = "0.2.2"
+    public static let version = "0.2.3"
     public static let bundleIdentifier = "ai.heyroute.heydive"
     public static let defaultEndpoint = "https://heyroute.cn"
 

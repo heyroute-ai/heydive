@@ -10,6 +10,14 @@ public enum HeyDivePermissionManager {
         HeyDiveConfigStore.primaryConfigDir.appendingPathComponent("binary-state.json", isDirectory: false)
     }
 
+    private static var screenProbeMarkerURL: URL {
+        HeyDiveConfigStore.primaryConfigDir.appendingPathComponent(".screen-probe-granted", isDirectory: false)
+    }
+
+    /// Cached in-process result of CGPreflightScreenCaptureAccess() at startup so we never spam
+    /// synchronous TCCAccessRequest() IPC in UI polling timers (SkyLight caches preflight per-process anyway).
+    private static var processLaunchScreenGranted: Bool?
+
     private struct BinaryPermissionState: Codable {
         var execSHA256: String
         var didCleanStaleTCC: Bool
@@ -53,6 +61,41 @@ public enum HeyDivePermissionManager {
         }
     }
 
+    /// Lightweight `<10ms` entry point for `--probe-screen`: runs in a fresh LaunchServices process
+    /// (clean SkyLight preflight cache, zero UI/WebKit) to detect live when the user toggles Screen Recording ON.
+    public static func runScreenProbeAndExit() -> Never {
+        if CGPreflightScreenCaptureAccess() {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: HeyDiveConfigStore.primaryConfigDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try? Data("1".utf8).write(to: screenProbeMarkerURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: screenProbeMarkerURL.path)
+        }
+        exit(0)
+    }
+
+    public static func clearScreenProbeMarker() {
+        try? FileManager.default.removeItem(at: screenProbeMarkerURL)
+    }
+
+    public static func consumeScreenProbeMarker() -> Bool {
+        let path = screenProbeMarkerURL.path
+        guard FileManager.default.fileExists(atPath: path) else { return false }
+        try? FileManager.default.removeItem(at: screenProbeMarkerURL)
+        return true
+    }
+
+    /// Spawns a hidden, non-activating LaunchServices probe (`--probe-screen`) to check fresh TCC state
+    /// without triggering any permission dialog.
+    public static func launchAsyncScreenProbe() {
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let targetApp = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/HeyDive.app"
+        guard FileManager.default.fileExists(atPath: targetApp) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-j", "-n", "-a", targetApp, "--args", "--probe-screen"]
+        try? proc.run()
+    }
+
     /// Removes duplicate non-active HeyDive.app registrations from macOS LaunchServices
     /// so System Settings -> Privacy & Security never displays duplicate "HeyDive" rows.
     public static func unregisterDuplicateAppBundles() {
@@ -78,27 +121,24 @@ public enum HeyDivePermissionManager {
         }
     }
 
-    /// Runs once on startup:
-    /// 1. Deduplicates LaunchServices registrations.
-    /// 2. If the binary SHA-256 changed (app upgrade/reinstall with ad-hoc signing) AND macOS TCC
-    ///    is rejecting the old CDHash entry, automatically deletes the stale TCC record ONCE before
-    ///    any permission UI opens, preventing ghost "already-ON" switches and duplicate rows.
     public static func reconcileOnLaunch() {
+        clearScreenProbeMarker()
         unregisterDuplicateAppBundles()
 
         let hash = currentExecutableSHA256()
         var state = loadState(currentHash: hash)
+
+        let initialScreen = CGPreflightScreenCaptureAccess()
+        processLaunchScreenGranted = initialScreen
+
         guard !state.didCleanStaleTCC else { return }
 
-        let hasScreen = CGPreflightScreenCaptureAccess()
         let hasAX = AXIsProcessTrusted()
-
-        // Only reset invalidated services when upgrading from a previous install where binary hash changed
         let hadPriorInstall = FileManager.default.fileExists(atPath: binaryStateURL.path)
             || UserDefaults.standard.bool(forKey: "heydive_onboarding_completed")
 
         if hadPriorInstall {
-            if !hasScreen {
+            if !initialScreen {
                 resetTCCService("ScreenCapture")
             }
             if !hasAX {
@@ -119,8 +159,18 @@ public enum HeyDivePermissionManager {
         proc.waitUntilExit()
     }
 
+    /// Reads cached startup ScreenCapture status (zero repeated TCC IPC spam).
     public static func hasScreenPermission(verifiedInSession: Bool = false) -> Bool {
-        CGPreflightScreenCaptureAccess() || verifiedInSession
+        if verifiedInSession {
+            processLaunchScreenGranted = true
+            return true
+        }
+        if let cached = processLaunchScreenGranted {
+            return cached
+        }
+        let granted = CGPreflightScreenCaptureAccess()
+        processLaunchScreenGranted = granted
+        return granted
     }
 
     public static func hasAccessibilityPermission() -> Bool {
@@ -138,7 +188,6 @@ public enum HeyDivePermissionManager {
         saveState(state)
     }
 
-    /// Needs guided card ONLY if API key, Screen Recording, or un-skipped Accessibility is missing.
     public static func needsPermissionGuide(screenVerified: Bool) -> Bool {
         if HeyDiveConfigStore.loadAPIKey().isEmpty { return true }
         if !hasScreenPermission(verifiedInSession: screenVerified) { return true }
@@ -146,8 +195,6 @@ public enum HeyDivePermissionManager {
         return false
     }
 
-    /// Triggers native Screen Recording prompt at most ONCE for this binary;
-    /// subsequent calls open System Settings directly without spamming duplicate system dialogs.
     public static func triggerScreenPermissionAction() {
         let hash = currentExecutableSHA256()
         var state = loadState(currentHash: hash)
@@ -162,8 +209,6 @@ public enum HeyDivePermissionManager {
         }
     }
 
-    /// Triggers native Accessibility prompt at most ONCE for this binary;
-    /// subsequent calls focus System Settings directly without spawning duplicate alert popups.
     public static func triggerAccessibilityPermissionAction() {
         let hash = currentExecutableSHA256()
         var state = loadState(currentHash: hash)
@@ -180,7 +225,6 @@ public enum HeyDivePermissionManager {
         }
     }
 
-    /// Requests microphone access silently via native 1-click popup at most once if notDetermined.
     public static func requestMicrophoneIfNeeded(completion: ((Bool) -> Void)? = nil) {
         let st = AVCaptureDevice.authorizationStatus(for: .audio)
         if st == .authorized {

@@ -32,6 +32,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
     private var currentStep: ActiveStep?
     private var waitingForScreenToggle = false
+    private var lastScreenProbeUptime: TimeInterval = 0
     private var waitingForAXToggle = false
     private var forceCredentialsMode = false
     private var manualInspectionMode = false
@@ -248,7 +249,47 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
     private func tickPermissionCheck() {
         guard !isAutoClosing else { return }
-        evaluateAndRenderStep()
+
+        if currentStep == .screenRecording {
+            // Only probe via fresh LaunchServices subprocess AFTER user clicked authorize, at gentle 1.1s cadence
+            if waitingForScreenToggle {
+                if HeyDivePermissionManager.consumeScreenProbeMarker() {
+                    triggerAutoRelaunchAfterScreenGranted()
+                    return
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastScreenProbeUptime >= 1.1 {
+                    lastScreenProbeUptime = now
+                    HeyDivePermissionManager.launchAsyncScreenProbe()
+                }
+            }
+            return
+        }
+
+        if currentStep == .accessibility {
+            if HeyDivePermissionManager.hasAccessibilityPermission() {
+                evaluateAndRenderStep()
+            }
+            return
+        }
+    }
+
+    private func triggerAutoRelaunchAfterScreenGranted() {
+        guard !isAutoClosing else { return }
+        isAutoClosing = true
+        stopPolling()
+        HeyDiveLogger.info("permission.screen_auto_detected_relaunching")
+
+        credContainer.isHidden = true
+        actionContainer.isHidden = true
+        stepBadgeLabel.stringValue = "✓ 屏幕录制已开启"
+        stepBadgeLabel.textColor = NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1)
+        titleLabel.stringValue = "已检测到录屏授权，正在自动继续…"
+        bodyLabel.stringValue = "无需手动重启，正在为您无缝切换到下一步。"
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+            self?.relaunchAppForScreenPermission()
+        }
     }
 
     private func evaluateAndRenderStep() {
@@ -298,11 +339,11 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
             stepBadgeLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.82, blue: 0.98, alpha: 1)
             titleLabel.stringValue = "开启屏幕录制权限"
             if waitingForScreenToggle {
-                bodyLabel.stringValue = "请在系统设置中打开 HeyDive 开关。若系统提示「退出并重新打开」直接点确认，或打开开关后点下方按钮生效："
-                setPrimaryButtonTitle("我已打开开关，立即重启生效", green: false)
-                secondaryBtn.title = "未看到设置窗口？点此打开屏幕录制设置"
+                bodyLabel.stringValue = "请在系统设置中打开 HeyDive 开关——开启后将自动检测并无缝进入下一步，无需手动重启。"
+                setPrimaryButtonTitle("打开屏幕录制设置页", green: false)
+                secondaryBtn.title = "已开启未自动跳转？点此立即生效"
             } else {
-                bodyLabel.stringValue = "让 HeyDive 实时看见桌面并在透明穿透画板上绘制引导（旧版本残留权限已自动清理，只需勾选一次）。"
+                bodyLabel.stringValue = "让 HeyDive 实时看见桌面并在透明穿透画板上绘制引导（只需授权一次）。"
                 setPrimaryButtonTitle("一键请求屏幕录制授权", green: true)
                 secondaryBtn.title = "稍后再说"
             }
@@ -391,9 +432,11 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
         case .screenRecording:
             if waitingForScreenToggle {
-                relaunchAppForScreenPermission()
+                HeyDivePermissionManager.openPrivacyPane("Privacy_ScreenCapture")
             } else {
                 waitingForScreenToggle = true
+                lastScreenProbeUptime = ProcessInfo.processInfo.systemUptime
+                HeyDivePermissionManager.clearScreenProbeMarker()
                 HeyDivePermissionManager.triggerScreenPermissionAction()
                 renderStep(.screenRecording)
             }
@@ -419,7 +462,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
         case .screenRecording:
             if waitingForScreenToggle {
-                HeyDivePermissionManager.openPrivacyPane("Privacy_ScreenCapture")
+                relaunchAppForScreenPermission()
             } else {
                 connectOnFinish = false
                 close()

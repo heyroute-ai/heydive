@@ -139,8 +139,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             "version": HeyDiveConfigStore.version,
             "endpoint": HeyDiveConfigStore.loadEndpoint(),
             "has_key": !HeyDiveConfigStore.loadAPIKey().isEmpty,
-            "screen_capture": CGPreflightScreenCaptureAccess(),
-            "accessibility": MacInputEngine.isAccessibilityTrusted(prompt: false),
+            "screen_capture": HeyDivePermissionManager.hasScreenPermission(),
+            "accessibility": HeyDivePermissionManager.hasAccessibilityPermission(),
             "microphone": AVCaptureDevice.authorizationStatus(for: .audio).rawValue
         ])
 
@@ -650,7 +650,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let apiKey = HeyDiveConfigStore.loadAPIKey()
-        let hasScreen = CGPreflightScreenCaptureAccess() || screenCaptureVerified
+        let hasScreen = HeyDivePermissionManager.hasScreenPermission(verifiedInSession: screenCaptureVerified)
         if apiKey.isEmpty || !hasScreen {
             HeyDiveLogger.info("session.connect_gated_by_onboarding", fields: [
                 "has_key": !apiKey.isEmpty,
