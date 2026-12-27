@@ -58,6 +58,20 @@ open /Applications/HeyDive.app
 
 To pre-configure your gateway endpoint and API key without echoing secrets in terminal logs, write your key directly to `~/.config/heydive/credential.key` with `chmod 600` and set `{"endpoint": "https://heyroute.ai"}` in `~/.config/heydive/config.json`.
 
+## Quick Start (Windows)
+
+Requirements: Windows 10 (1903+) or Windows 11 (`x86_64`).
+
+- **Direct Download (Latest)**: [`HeyDive-windows-x86_64.zip`](https://github.com/heyroute-ai/heydive/releases/latest/download/HeyDive-windows-x86_64.zip) — unzip and double-click `HeyDive.exe` (single self-contained native binary, zero Electron / zero external DLLs).
+- **Build from Source**:
+
+```powershell
+cargo test --manifest-path apps/windows/Cargo.toml
+.\apps\windows\scripts\package-windows.ps1 -OutDir dist
+.\dist\HeyDive.exe --doctor | Out-String
+Start-Process .\dist\HeyDive.exe
+```
+
 ---
 
 ## North Star Specifications

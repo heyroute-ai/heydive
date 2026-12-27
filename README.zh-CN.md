@@ -34,6 +34,20 @@
 open /Applications/HeyDive.app
 ```
 
+## 快速体验（Windows）
+
+环境要求：Windows 10（1903+）或 Windows 11（`x86_64`），免繁琐隐私授权弹窗，单文件原生运行。
+
+- **直接下载最新版**：[`HeyDive-windows-x86_64.zip`](https://github.com/heyroute-ai/heydive/releases/latest/download/HeyDive-windows-x86_64.zip) — 解压后双击 `HeyDive.exe` 即可启动。
+- **源码构建与自检**：
+
+```powershell
+cargo test --manifest-path apps/windows/Cargo.toml
+.\apps\windows\scripts\package-windows.ps1 -OutDir dist
+.\dist\HeyDive.exe --doctor | Out-String
+Start-Process .\dist\HeyDive.exe
+```
+
 ---
 
 ## 北极星产品与技术规范

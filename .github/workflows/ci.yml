@@ -7,9 +7,35 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
+  changes:
+    name: Detect Platform Changes
+    runs-on: ubuntu-latest
+    outputs:
+      macos: ${{ steps.filter.outputs.macos }}
+      windows: ${{ steps.filter.outputs.windows }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            macos:
+              - 'apps/macos/**'
+              - 'protocol/**'
+              - '.github/workflows/ci.yml'
+            windows:
+              - 'apps/windows/**'
+              - 'protocol/**'
+              - '.github/workflows/ci.yml'
+
   build-macos:
     name: Build macOS Native App
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || needs.changes.outputs.macos == 'true'
     runs-on: macos-14
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -29,12 +55,17 @@ jobs:
         with:
           name: HeyDive-macos
           path: dist/HeyDive.app
+      - name: Upload macOS Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/HeyDive-macos-arm64.zip
 
   build-windows:
     name: Build & Verify Windows Native Client
+    needs: changes
+    if: startsWith(github.ref, 'refs/tags/v') || needs.changes.outputs.windows == 'true'
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
