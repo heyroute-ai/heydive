@@ -989,16 +989,41 @@ mod win32_capsule {
                         "session.ice_state",
                         &[("session_id", &self.active_session_id), ("state", &state)],
                     );
-                    if (state == "connected" || state == "completed") && !self.is_connected {
-                        self.is_connecting = false;
-                        self.is_connected = true;
-                        if self.session_start.is_none() {
-                            self.session_start = Some(Instant::now());
-                        }
+                    if (state == "connected" || state == "completed") && self.is_connecting && !self.is_connected {
+                        // Do NOT mark connected or start timer until DataChannel and session.created are truly ready.
+                        self.connecting_label = "通道握手…".to_string();
                         self.render();
-                    } else if state == "failed" {
+                    } else if matches!(state.as_str(), "failed" | "disconnected" | "closed")
+                        && (self.is_connected || self.is_connecting)
+                    {
                         self.show_toast("连接断开", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2000);
-                        self.emergency_stop("ice_failed");
+                        let reason = if state == "failed" {
+                            "ice_failed"
+                        } else if state == "disconnected" {
+                            "ice_disconnected"
+                        } else {
+                            "ice_closed"
+                        };
+                        self.emergency_stop(reason);
+                    }
+                }
+                TransportEvent::PeerStateChanged(state) => {
+                    logger::info(
+                        "session.pc_state",
+                        &[("session_id", &self.active_session_id), ("state", &state)],
+                    );
+                    if matches!(state.as_str(), "failed" | "disconnected" | "closed")
+                        && (self.is_connected || self.is_connecting)
+                    {
+                        self.show_toast("连接断开", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2000);
+                        self.emergency_stop(&format!("pc_{}", state));
+                    }
+                }
+                TransportEvent::DataChannelOpen => {
+                    logger::info("session.dc_open", &[("session_id", &self.active_session_id)]);
+                    if self.is_connecting && !self.is_connected {
+                        self.connecting_label = "就绪中…".to_string();
+                        self.render();
                     }
                 }
                 TransportEvent::SessionCreated {
@@ -1033,15 +1058,26 @@ mod win32_capsule {
                             ("http_status", &status_code.to_string()),
                         ],
                     );
+                    if matches!(status_code, 401 | 402 | 403 | 404)
+                        && (self.is_connected || self.is_connecting)
+                    {
+                        let label = if status_code == 404 {
+                            "会话已断开"
+                        } else if status_code == 401 {
+                            "密钥无效"
+                        } else {
+                            "余额不足"
+                        };
+                        self.show_toast(label, OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2200);
+                        self.emergency_stop(&format!("heartbeat_{}", status_code));
+                    }
                 }
                 TransportEvent::Ready => {
                     logger::info("session.ready", &[("session_id", &self.active_session_id)]);
                     if !self.is_connected {
                         self.is_connecting = false;
                         self.is_connected = true;
-                        if self.session_start.is_none() {
-                            self.session_start = Some(Instant::now());
-                        }
+                        self.session_start = Some(Instant::now());
                         self.render();
                     }
                 }
@@ -1076,6 +1112,12 @@ mod win32_capsule {
                         "密钥无效"
                     } else if msg.contains("402") || msg.contains("余额") {
                         "余额不足"
+                    } else if msg.contains("404") {
+                        "会话已断开"
+                    } else if msg.contains("分组") {
+                        "分组不支持"
+                    } else if msg.contains("超时") {
+                        "握手超时"
                     } else {
                         "连接异常"
                     };

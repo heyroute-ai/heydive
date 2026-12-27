@@ -5,21 +5,25 @@ use crate::logger;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+use webrtc::dtls_transport::dtls_transport_state::RTCDtlsTransportState;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
@@ -39,6 +43,8 @@ pub struct SessionBootstrapRequest {
 pub enum TransportEvent {
     Status(String),
     IceStateChanged(String),
+    PeerStateChanged(String),
+    DataChannelOpen,
     SessionCreated {
         session_id: String,
         heartbeat_sec: u64,
@@ -113,19 +119,9 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 502 | 503 | 504)
 }
 
-fn default_stun_servers() -> Vec<RTCIceServer> {
-    vec![RTCIceServer {
-        urls: vec![
-            "stun:stun.l.google.com:19302".to_string(),
-            "stun:stun.cloudflare.com:3478".to_string(),
-        ],
-        ..Default::default()
-    }]
-}
-
 fn parse_ice_servers(val: &Value) -> Vec<RTCIceServer> {
     let Some(arr) = val.get("ice_servers").and_then(|v| v.as_array()) else {
-        return default_stun_servers();
+        return Vec::new();
     };
     let mut servers = Vec::new();
     for item in arr {
@@ -163,11 +159,78 @@ fn parse_ice_servers(val: &Value) -> Vec<RTCIceServer> {
             ..Default::default()
         });
     }
-    if servers.is_empty() {
-        default_stun_servers()
-    } else {
-        servers
+    // Preserve explicit empty ice_servers: [] (server media relay mode rewrites SDP Answer
+    // candidates directly; falling back to Google/Cloudflare STUN times out on direct CN links).
+    servers
+}
+
+/// Produce a redacted structural summary of an SDP offer or answer without leaking IPs or secrets.
+fn summarize_sdp(sdp: &str) -> String {
+    let mut has_ice_lite = false;
+    let mut has_ufrag = false;
+    let mut has_fingerprint = false;
+    let mut host_cands = 0usize;
+    let mut srflx_cands = 0usize;
+    let mut relay_cands = 0usize;
+    let mut other_cands = 0usize;
+    let mut m_lines: Vec<String> = Vec::new();
+    let mut setup_roles: Vec<String> = Vec::new();
+
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line == "a=ice-lite" {
+            has_ice_lite = true;
+        } else if line.starts_with("a=ice-ufrag:") {
+            has_ufrag = true;
+        } else if line.starts_with("a=fingerprint:") {
+            has_fingerprint = true;
+        } else if let Some(rest) = line.strip_prefix("m=") {
+            if let Some(kind) = rest.split_whitespace().next() {
+                m_lines.push(kind.to_string());
+            }
+        } else if let Some(role) = line.strip_prefix("a=setup:") {
+            let role = role.trim().to_string();
+            if !setup_roles.contains(&role) {
+                setup_roles.push(role);
+            }
+        } else if line.starts_with("a=candidate:") {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let mut ctype = "unknown";
+            for i in 0..fields.len().saturating_sub(1) {
+                if fields[i].eq_ignore_ascii_case("typ") {
+                    ctype = fields[i + 1];
+                    break;
+                }
+            }
+            match ctype.to_ascii_lowercase().as_str() {
+                "host" => host_cands += 1,
+                "srflx" => srflx_cands += 1,
+                "relay" => relay_cands += 1,
+                _ => other_cands += 1,
+            }
+        }
     }
+
+    format!(
+        "m={} ice_lite={} setup={} ufrag={} fp={} cand_host={} cand_srflx={} cand_relay={} cand_other={}",
+        if m_lines.is_empty() {
+            "none".to_string()
+        } else {
+            m_lines.join(",")
+        },
+        has_ice_lite,
+        if setup_roles.is_empty() {
+            "none".to_string()
+        } else {
+            setup_roles.join(",")
+        },
+        has_ufrag,
+        has_fingerprint,
+        host_cands,
+        srflx_cands,
+        relay_cands,
+        other_cands
+    )
 }
 
 /// Spawn a live WebRTC realtime session on the provided Tokio runtime handle.
@@ -217,7 +280,7 @@ async fn run_session(
         .first()
         .cloned()
         .unwrap_or_else(|| config::DEFAULT_ENDPOINT.to_string());
-    let mut ice_servers = default_stun_servers();
+    let mut ice_servers: Vec<RTCIceServer> = Vec::new();
     let mut hinted_hb_sec: u64 = 10;
 
     for cand in &candidates {
@@ -256,6 +319,17 @@ async fn run_session(
                 chosen_base = cand.trim_end_matches('/').to_string();
                 if resp.status().is_success() {
                     if let Ok(json_val) = resp.json::<Value>().await {
+                        if json_val.get("skydive_available").and_then(|v| v.as_bool()) == Some(false)
+                        {
+                            emit(TransportEvent::Error(
+                                "当前 API Key 所在分组不支持 HeyDive 实时桌面".to_string(),
+                            ));
+                            emit(TransportEvent::Disconnected {
+                                session_id: String::new(),
+                                total_billed_sec: 0,
+                            });
+                            return;
+                        }
                         ice_servers = parse_ice_servers(&json_val);
                         if let Some(hb) = json_val
                             .get("heartbeat_interval_sec")
@@ -267,6 +341,14 @@ async fn run_session(
                         }
                     }
                 }
+                logger::info(
+                    "signaling.ice_selected",
+                    &[
+                        ("endpoint", &chosen_base),
+                        ("ice_server_count", &ice_servers.len().to_string()),
+                        ("heartbeat_sec", &hinted_hb_sec.to_string()),
+                    ],
+                );
                 break;
             }
             Err(e) => {
@@ -303,7 +385,15 @@ async fn run_session(
         }
     };
 
+    let mut setting_engine = SettingEngine::default();
+    // Explicitly advertise standard WebRTC DTLS-SRTP profiles for Realtime API interoperability.
+    setting_engine.set_srtp_protection_profiles(vec![
+        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+    ]);
+
     let api = APIBuilder::new()
+        .with_setting_engine(setting_engine)
         .with_media_engine(m)
         .with_interceptor_registry(registry)
         .build();
@@ -325,7 +415,32 @@ async fn run_session(
         }
     };
 
-    // Add outbound H.264 video track
+    // Add outbound Opus audio track first (m=audio, matching macOS / standard Realtime offer layout)
+    let audio_track = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+            rtcp_feedback: vec![],
+        },
+        "mic".to_owned(),
+        "heydive".to_owned(),
+    ));
+    if let Err(e) = pc
+        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
+        .await
+    {
+        emit(TransportEvent::Error(format!("音频轨挂载失败: {}", e)));
+        let _ = pc.close().await;
+        emit(TransportEvent::Disconnected {
+            session_id: String::new(),
+            total_billed_sec: 0,
+        });
+        return;
+    }
+
+    // Add outbound H.264 video track second (m=video)
     let video_track = Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
@@ -343,31 +458,6 @@ async fn run_session(
         .await
     {
         emit(TransportEvent::Error(format!("视频轨挂载失败: {}", e)));
-        let _ = pc.close().await;
-        emit(TransportEvent::Disconnected {
-            session_id: String::new(),
-            total_billed_sec: 0,
-        });
-        return;
-    }
-
-    // Add outbound Opus audio track
-    let audio_track = Arc::new(TrackLocalStaticSample::new(
-        RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48000,
-            channels: 2,
-            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        "mic".to_owned(),
-        "heydive".to_owned(),
-    ));
-    if let Err(e) = pc
-        .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
-        .await
-    {
-        emit(TransportEvent::Error(format!("音频轨挂载失败: {}", e)));
         let _ = pc.close().await;
         emit(TransportEvent::Disconnected {
             session_id: String::new(),
@@ -401,8 +491,13 @@ async fn run_session(
         })
     }));
 
+    let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<&'static str>();
+    let ready_seen = Arc::new(AtomicBool::new(false));
+    let dc_open_seen = Arc::new(AtomicBool::new(false));
+
     // Track ICE state changes
     let emit_ice = Arc::clone(&emit);
+    let abort_ice = abort_tx.clone();
     pc.on_ice_connection_state_change(Box::new(move |state: RTCIceConnectionState| {
         let label = match state {
             RTCIceConnectionState::New => "new",
@@ -415,8 +510,64 @@ async fn run_session(
             _ => "unknown",
         };
         emit_ice(TransportEvent::IceStateChanged(label.to_string()));
+        if matches!(
+            state,
+            RTCIceConnectionState::Failed
+                | RTCIceConnectionState::Disconnected
+                | RTCIceConnectionState::Closed
+        ) {
+            let _ = abort_ice.send(label);
+        }
         Box::pin(async {})
     }));
+
+    // Track overall PeerConnection state changes
+    let emit_pc = Arc::clone(&emit);
+    let abort_pc = abort_tx.clone();
+    pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
+        let label = match state {
+            RTCPeerConnectionState::New => "new",
+            RTCPeerConnectionState::Connecting => "connecting",
+            RTCPeerConnectionState::Connected => "connected",
+            RTCPeerConnectionState::Disconnected => "disconnected",
+            RTCPeerConnectionState::Failed => "failed",
+            RTCPeerConnectionState::Closed => "closed",
+            _ => "unknown",
+        };
+        emit_pc(TransportEvent::PeerStateChanged(label.to_string()));
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Disconnected
+                | RTCPeerConnectionState::Closed
+        ) {
+            let _ = abort_pc.send(label);
+        }
+        Box::pin(async {})
+    }));
+
+    // Track DTLS transport state transitions for diagnostics and early failure detection
+    let abort_dtls = abort_tx.clone();
+    pc.sctp().transport().on_state_change(Box::new(
+        move |state: RTCDtlsTransportState| {
+            let label = match state {
+                RTCDtlsTransportState::New => "new",
+                RTCDtlsTransportState::Connecting => "connecting",
+                RTCDtlsTransportState::Connected => "connected",
+                RTCDtlsTransportState::Closed => "closed",
+                RTCDtlsTransportState::Failed => "failed",
+                _ => "unknown",
+            };
+            logger::info("session.dtls_state", &[("state", label)]);
+            if matches!(
+                state,
+                RTCDtlsTransportState::Failed | RTCDtlsTransportState::Closed
+            ) {
+                let _ = abort_dtls.send("dtls_failed");
+            }
+            Box::pin(async {})
+        },
+    ));
 
     // Create negotiated ordered DataChannel "oai-events" (id: 0) matching macOS v0.2.4
     let dc_init = RTCDataChannelInit {
@@ -447,11 +598,29 @@ async fn run_session(
 
     {
         let start_ref = Arc::clone(&session_start);
+        let emit_open = Arc::clone(&emit);
+        let open_flag = Arc::clone(&dc_open_seen);
         dc.on_open(Box::new(move || {
+            open_flag.store(true, Ordering::Relaxed);
             if let Ok(mut guard) = start_ref.lock() {
                 *guard = Instant::now();
             }
             logger::info("datachannel.open", &[("label", "oai-events")]);
+            emit_open(TransportEvent::DataChannelOpen);
+            Box::pin(async {})
+        }));
+    }
+
+    {
+        dc.on_close(Box::new(|| {
+            logger::info("datachannel.close", &[("label", "oai-events")]);
+            Box::pin(async {})
+        }));
+    }
+
+    {
+        dc.on_error(Box::new(|err| {
+            logger::warn("datachannel.error", &[("error", &err.to_string())]);
             Box::pin(async {})
         }));
     }
@@ -461,11 +630,13 @@ async fn run_session(
         let seen_ref = Arc::clone(&seen_cmds);
         let start_ref = Arc::clone(&session_start);
         let audio_clear_ref = Arc::clone(&audio_pipeline);
+        let ready_flag = Arc::clone(&ready_seen);
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let emit_dc = Arc::clone(&emit_dc);
             let seen_ref = Arc::clone(&seen_ref);
             let start_ref = Arc::clone(&start_ref);
             let audio_clear_ref = Arc::clone(&audio_clear_ref);
+            let ready_flag = Arc::clone(&ready_flag);
             Box::pin(async move {
                 let Ok(text) = std::str::from_utf8(&msg.data) else {
                     return;
@@ -476,6 +647,7 @@ async fn run_session(
                 let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match ev_type {
                     "session.created" => {
+                        ready_flag.store(true, Ordering::Relaxed);
                         emit_dc(TransportEvent::Ready);
                     }
                     "audio_clear" => {
@@ -570,6 +742,7 @@ async fn run_session(
             return;
         }
     };
+    logger::info("sdp.offer", &[("summary", &summarize_sdp(&local_sdp))]);
 
     let body = json!({
         "session": {
@@ -734,6 +907,7 @@ async fn run_session(
         return;
     }
 
+    logger::info("sdp.answer", &[("summary", &summarize_sdp(&answer_sdp))]);
     let answer = match RTCSessionDescription::answer(answer_sdp) {
         Ok(a) => a,
         Err(e) => {
@@ -767,13 +941,17 @@ async fn run_session(
         initial_billed_sec,
     });
 
-    // Main session control + 10s pulse heartbeat loop
+    // Main session control + 10s pulse heartbeat loop + handshake timeout watchdog
     let mut total_billed_sec = initial_billed_sec;
+    let mut skip_hangup = false;
     let mut hb_interval =
         tokio::time::interval(Duration::from_millis(heartbeat_sec * 1000 + 250));
     hb_interval.tick().await; // consume immediate first tick
+    let ready_timeout = tokio::time::sleep(Duration::from_secs(25));
+    tokio::pin!(ready_timeout);
 
     loop {
+        let ready_done = ready_seen.load(Ordering::Relaxed);
         tokio::select! {
             ctrl = cmd_rx.recv() => {
                 match ctrl {
@@ -800,6 +978,21 @@ async fn run_session(
                         break;
                     }
                 }
+            }
+            Some(reason) = abort_rx.recv() => {
+                logger::warn("session.transport_abort", &[("session_id", &session_id), ("reason", reason)]);
+                break;
+            }
+            _ = &mut ready_timeout, if !ready_done => {
+                logger::warn(
+                    "session.ready_timeout",
+                    &[
+                        ("session_id", &session_id),
+                        ("dc_open", if dc_open_seen.load(Ordering::Relaxed) { "true" } else { "false" }),
+                    ],
+                );
+                emit(TransportEvent::Error("语音数据通道握手超时".to_string()));
+                break;
             }
             _ = hb_interval.tick(), if !session_id.is_empty() => {
                 let hb_url = format!("{}/v1/skydive/sessions/{}/heartbeat", active_base, session_id);
@@ -839,6 +1032,14 @@ async fn run_session(
                             if code == 402 || code == 403 {
                                 emit(TransportEvent::Error("余额不足，会话已结束".to_string()));
                                 break;
+                            } else if code == 401 {
+                                emit(TransportEvent::Error("API Key 无效 (401)".to_string()));
+                                break;
+                            } else if code == 404 {
+                                logger::warn("session.heartbeat_not_found", &[("session_id", &session_id)]);
+                                emit(TransportEvent::Error("会话已结束 (404)".to_string()));
+                                skip_hangup = true;
+                                break;
                             }
                         }
                     }
@@ -856,7 +1057,7 @@ async fn run_session(
     let _ = dc.close().await;
     let _ = pc.close().await;
 
-    if !session_id.is_empty() {
+    if !session_id.is_empty() && !skip_hangup {
         let hangup_url = format!("{}/v1/skydive/sessions/{}/hangup", active_base, session_id);
         if let Ok(r) = http
             .post(&hangup_url)
@@ -879,4 +1080,41 @@ async fn run_session(
         session_id,
         total_billed_sec,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ice_servers_preserves_empty_relay_array() {
+        let empty = json!({ "ice_servers": [] });
+        assert!(parse_ice_servers(&empty).is_empty());
+
+        let missing = json!({});
+        assert!(parse_ice_servers(&missing).is_empty());
+
+        let populated = json!({
+            "ice_servers": [{
+                "urls": ["turn:relay.example.com:3478"],
+                "username": "u",
+                "credential": "p"
+            }]
+        });
+        let parsed = parse_ice_servers(&populated);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].urls, vec!["turn:relay.example.com:3478"]);
+    }
+
+    #[test]
+    fn test_summarize_sdp_redacts_ips_and_secrets() {
+        let sdp = "v=0\r\na=ice-lite\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:secretufrag\r\na=fingerprint:sha-256 AA:BB\r\na=setup:passive\r\na=candidate:1 1 udp 2130706431 45.62.125.152 21424 typ host\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        let sum = summarize_sdp(sdp);
+        assert!(!sum.contains("45.62.125.152"));
+        assert!(!sum.contains("secretufrag"));
+        assert!(sum.contains("m=audio,application"));
+        assert!(sum.contains("ice_lite=true"));
+        assert!(sum.contains("setup=passive"));
+        assert!(sum.contains("cand_host=1"));
+    }
 }
