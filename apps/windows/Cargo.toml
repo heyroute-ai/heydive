@@ -1,20 +1,51 @@
 [package]
 name = "heydive-windows"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "HeyDive native Windows desktop co-pilot (Win32 DirectComposition click-through canvas, Windows.Graphics.Capture, SendInput courtesy engine)"
+description = "HeyDive native Windows desktop co-pilot (Win32 Direct2D click-through canvas, DXGI Desktop Duplication, WASAPI Opus/H.264 WebRTC, SendInput courtesy engine)"
 
 [dependencies]
+audiopus = "0.2"
+bytes = "1.7"
+chrono = { version = "0.4", features = ["clock"] }
+cpal = "0.15"
+openh264 = { version = "0.6", default-features = false, features = ["source"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+uuid = { version = "1.11", features = ["v4"] }
+webrtc = "0.12"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Foundation_Numerics",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

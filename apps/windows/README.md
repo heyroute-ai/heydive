@@ -16,9 +16,11 @@ Native Windows client implementation for **HeyDive**, architected for **Windows 
 4. **Frosted Acrylic / Mica Floating Capsule**
    - Non-activating top-center HUD bar (`DwmSetWindowAttribute` `DWMWA_SYSTEMBACKDROP_TYPE`) with global emergency stop (`Ctrl+Shift+.` and double-`Esc`).
 
-## Build & Preflight Check
+## Build, Test & Package
 
 ```powershell
-cargo build --release --manifest-path apps/windows/Cargo.toml
-.\apps\windows\target\release\heydive-windows.exe --doctor
+cargo test --manifest-path apps/windows/Cargo.toml
+.\apps\windows\scripts\package-windows.ps1 -OutDir dist
+.\dist\HeyDive.exe --doctor | Out-String
+.\dist\HeyDive.exe --logs | Out-String
 ```

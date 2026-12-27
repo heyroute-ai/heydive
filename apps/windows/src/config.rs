@@ -1,12 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.1.0";
-pub const DEFAULT_ENDPOINT: &str = "https://heyroute.cn";
+pub const VERSION: &str = "0.3.0";
+pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
+pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const DOMESTIC_SIGNALING_POOL: &[&str] = &[
+    "https://cn.heydive.work",
+    "https://cn.heydive.shop",
+    "https://cn.heydive.icu",
+    "https://cn.heydive.fun",
+    "https://cn.nordunit.cloud",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeyDiveConfig {
     pub endpoint: String,
     pub provider: String,
@@ -16,21 +25,57 @@ impl Default for HeyDiveConfig {
     fn default() -> Self {
         Self {
             endpoint: DEFAULT_ENDPOINT.to_string(),
-            provider: "heyroute-realtime-v1".to_string(),
+            provider: DEFAULT_PROVIDER.to_string(),
         }
     }
 }
 
-pub fn config_dir() -> PathBuf {
-    if let Ok(appdata) = env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return PathBuf::from(appdata).join("HeyDive");
+/// Resolve HeyDive configuration directory using dual-path priority:
+/// 1. `%USERPROFILE%\.config\heydive` if `credential.key` or `config.json` already exists there.
+/// 2. `%APPDATA%\HeyDive` if `credential.key` or `config.json` already exists there.
+/// 3. Default to `%USERPROFILE%\.config\heydive` for first-time creation.
+pub fn resolve_config_dir(user_profile: Option<&Path>, appdata: Option<&Path>) -> PathBuf {
+    let dot_config = user_profile
+        .map(|p| p.join(".config").join("heydive"))
+        .unwrap_or_else(|| PathBuf::from(".config").join("heydive"));
+
+    if has_config_artifacts(&dot_config) {
+        return dot_config;
+    }
+
+    if let Some(ad) = appdata {
+        let appdata_dir = ad.join("HeyDive");
+        if has_config_artifacts(&appdata_dir) {
+            return appdata_dir;
         }
     }
-    let home = env::var("USERPROFILE")
+
+    dot_config
+}
+
+fn has_config_artifacts(dir: &Path) -> bool {
+    dir.join("credential.key").is_file() || dir.join("config.json").is_file()
+}
+
+pub fn config_dir() -> PathBuf {
+    let user_profile = env::var("USERPROFILE")
         .or_else(|_| env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("heydive")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let appdata = env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    resolve_config_dir(user_profile.as_deref(), appdata.as_deref())
+}
+
+fn heyroute_compat_dir() -> Option<PathBuf> {
+    env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("heyroute"))
 }
 
 pub fn normalize_endpoint(raw: &str) -> String {
@@ -44,13 +89,27 @@ pub fn normalize_endpoint(raw: &str) -> String {
             break;
         }
     }
-    if !s.to_ascii_lowercase().starts_with("https://") && !s.to_ascii_lowercase().starts_with("http://") {
+    for prefix in ["http+heydive-v1://", "http+skydive-v1://"] {
+        if s.to_ascii_lowercase().starts_with(prefix) {
+            s = format!("http://{}", &s[prefix.len()..]);
+            break;
+        }
+    }
+    if !s.to_ascii_lowercase().starts_with("https://")
+        && !s.to_ascii_lowercase().starts_with("http://")
+    {
         s = format!("https://{}", s);
     }
     while s.ends_with('/') {
         s.pop();
     }
-    for suffix in ["/v1/realtime/sd", "/realtime/sd", "/v1/skydive/sessions", "/v1"] {
+    for suffix in [
+        "/v1/realtime/sd",
+        "/realtime/sd",
+        "/v1/skydive/sessions",
+        "/skydive/sessions",
+        "/v1",
+    ] {
         if s.to_ascii_lowercase().ends_with(suffix) {
             let new_len = s.len() - suffix.len();
             s.truncate(new_len);
@@ -67,20 +126,198 @@ pub fn normalize_endpoint(raw: &str) -> String {
     }
 }
 
+/// Strip surrounding whitespace, newlines, optional quotes, and accidental `Bearer ` prefix.
+pub fn normalize_key(raw: &str) -> String {
+    let mut k = raw.trim().to_string();
+    if k.len() >= 7 && k[..7].eq_ignore_ascii_case("bearer ") {
+        k = k[7..].trim().to_string();
+    }
+    if (k.starts_with('"') && k.ends_with('"') && k.len() >= 2)
+        || (k.starts_with('\'') && k.ends_with('\'') && k.len() >= 2)
+    {
+        k = k[1..k.len() - 1].trim().to_string();
+    }
+    if k.len() >= 7 && k[..7].eq_ignore_ascii_case("bearer ") {
+        k = k[7..].trim().to_string();
+    }
+    k
+}
+
+/// Build deduplicated ordered failover candidate list starting with the configured endpoint,
+/// followed by the 5 domestic signaling lines.
+pub fn fallback_endpoints(primary: &str) -> Vec<String> {
+    let norm_primary = normalize_endpoint(primary);
+    let mut out = vec![norm_primary.clone()];
+    for &candidate in DOMESTIC_SIGNALING_POOL {
+        if candidate != norm_primary && !out.iter().any(|existing| existing == candidate) {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
 pub fn load_config() -> HeyDiveConfig {
-    let path = config_dir().join("config.json");
-    if let Ok(raw) = fs::read_to_string(path) {
+    let primary = config_dir().join("config.json");
+    if let Ok(raw) = fs::read_to_string(&primary) {
         if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(&raw) {
             cfg.endpoint = normalize_endpoint(&cfg.endpoint);
+            if cfg.provider.trim().is_empty() {
+                cfg.provider = DEFAULT_PROVIDER.to_string();
+            }
             return cfg;
+        }
+    }
+    if let Some(compat) = heyroute_compat_dir().map(|d| d.join("skydive.json")) {
+        if let Ok(raw) = fs::read_to_string(&compat) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ep) = v.get("endpoint").and_then(|e| e.as_str()) {
+                    return HeyDiveConfig {
+                        endpoint: normalize_endpoint(ep),
+                        provider: DEFAULT_PROVIDER.to_string(),
+                    };
+                }
+            }
         }
     }
     HeyDiveConfig::default()
 }
 
+pub fn load_api_key() -> String {
+    let primary = config_dir().join("credential.key");
+    if let Ok(raw) = fs::read_to_string(&primary) {
+        let k = normalize_key(&raw);
+        if !k.is_empty() {
+            return k;
+        }
+    }
+    if let Some(compat) = heyroute_compat_dir().map(|d| d.join("skydive.key")) {
+        if let Ok(raw) = fs::read_to_string(&compat) {
+            let k = normalize_key(&raw);
+            if !k.is_empty() {
+                return k;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn active_credential_path() -> PathBuf {
+    let primary = config_dir().join("credential.key");
+    if primary.is_file() {
+        return primary;
+    }
+    if let Some(compat) = heyroute_compat_dir().map(|d| d.join("skydive.key")) {
+        if compat.is_file() {
+            return compat;
+        }
+    }
+    primary
+}
+
 pub fn has_credential() -> bool {
-    let key_path = config_dir().join("credential.key");
-    fs::read_to_string(key_path)
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
+    !load_api_key().is_empty()
+}
+
+pub fn save_credentials(endpoint: Option<&str>, api_key: &str) -> std::io::Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+
+    let mut cfg = load_config();
+    if let Some(ep) = endpoint {
+        if !ep.trim().is_empty() {
+            cfg.endpoint = normalize_endpoint(ep);
+        }
+    }
+    let cfg_path = dir.join("config.json");
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(cfg_path, json)?;
+
+    let clean_key = normalize_key(api_key);
+    if !clean_key.is_empty() {
+        let key_path = dir.join("credential.key");
+        fs::write(key_path, format!("{}\n", clean_key))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("heydive_test_{}_{}", tag, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_dual_path_config_dir_priority() {
+        let base = make_temp_dir("dual_path");
+        let user_profile = base.join("profile");
+        let appdata = base.join("appdata");
+        fs::create_dir_all(&user_profile).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+
+        // Neither exists -> defaults to %USERPROFILE%\.config\heydive
+        let default_dir = resolve_config_dir(Some(&user_profile), Some(&appdata));
+        assert_eq!(default_dir, user_profile.join(".config").join("heydive"));
+
+        // Only APPDATA\HeyDive exists -> picks APPDATA\HeyDive
+        let ad_heydive = appdata.join("HeyDive");
+        fs::create_dir_all(&ad_heydive).unwrap();
+        fs::write(ad_heydive.join("credential.key"), "placeholder\n").unwrap();
+        let picked_ad = resolve_config_dir(Some(&user_profile), Some(&appdata));
+        assert_eq!(picked_ad, ad_heydive);
+
+        // Both exist -> prefers %USERPROFILE%\.config\heydive
+        let dot_heydive = user_profile.join(".config").join("heydive");
+        fs::create_dir_all(&dot_heydive).unwrap();
+        fs::write(dot_heydive.join("config.json"), "{}").unwrap();
+        let picked_dot = resolve_config_dir(Some(&user_profile), Some(&appdata));
+        assert_eq!(picked_dot, dot_heydive);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_normalize_endpoint_and_five_line_failover() {
+        assert_eq!(
+            normalize_endpoint("https+heydive-v1://cn.heydive.work/v1/realtime/sd/"),
+            "https://cn.heydive.work"
+        );
+        assert_eq!(
+            normalize_endpoint("cn.heydive.shop/v1/skydive/sessions"),
+            "https://cn.heydive.shop"
+        );
+        assert_eq!(normalize_endpoint("   "), DEFAULT_ENDPOINT);
+
+        let list = fallback_endpoints("https://custom.example.com/v1");
+        assert_eq!(list.len(), 6);
+        assert_eq!(list[0], "https://custom.example.com");
+        assert_eq!(list[1], "https://cn.heydive.work");
+        assert_eq!(list[5], "https://cn.nordunit.cloud");
+
+        let dedup = fallback_endpoints("https://cn.heydive.icu/");
+        assert_eq!(dedup.len(), 5);
+        assert_eq!(dedup[0], "https://cn.heydive.icu");
+        assert_eq!(dedup[1], "https://cn.heydive.work");
+    }
+
+    #[test]
+    fn test_normalize_key_strips_bearer_and_quotes() {
+        assert_eq!(
+            normalize_key("  Bearer \"demo_token_123456\" \r\n"),
+            "demo_token_123456"
+        );
+        assert_eq!(
+            normalize_key("'bearer demo_token_abcdef'"),
+            "demo_token_abcdef"
+        );
+    }
 }
