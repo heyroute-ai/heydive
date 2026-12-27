@@ -251,16 +251,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             self.wizardWindow?.repositionIfVisible()
         }
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.appearance = NSAppearance(named: .vibrantDark)
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = h / 2
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        let effect = FrostedGlassView(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2)
 
         // Left: Status Dot + Label / Timer
         statusDotView = NSView(frame: NSRect(x: 14, y: 18, width: 8, height: 8))
@@ -339,16 +330,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         promptDrawerPanel.backgroundColor = .clear
         promptDrawerPanel.hasShadow = true
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.appearance = NSAppearance(named: .vibrantDark)
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 19
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        let effect = FrostedGlassView(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 19)
 
         promptField = NSTextField(frame: NSRect(x: 14, y: 8, width: w - 28, height: 22))
         promptField.isBordered = false
@@ -697,6 +679,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                     self.screenCaptureVerified = true
                     self.transport.connect(
                         baseUrl: baseUrl,
+                        fallbackUrls: HeyDiveConfigStore.fallbackEndpoints(primary: baseUrl),
                         apiKey: apiKey,
                         enableMic: canUseMic,
                         muted: self.isMicMuted,

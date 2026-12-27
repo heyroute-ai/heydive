@@ -94,9 +94,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
     }
 
-    public func connect(baseUrl: String, apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int) {
+    public func connect(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int) {
         let cfg: [String: Any] = [
             "baseUrl": baseUrl,
+            "fallbackUrls": fallbackUrls,
             "apiKey": apiKey,
             "enableMic": enableMic,
             "muted": muted,
@@ -189,7 +190,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     <audio id="a" autoplay></audio>
     <script>
     let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null, pumpTimer = null;
-    let activeSessionId = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false;
+    let activeSessionId = "", activeBaseUrl = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false;
     const seen = new Set();
     const canvas = document.getElementById("c");
     const ctx2d = canvas.getContext("2d");
@@ -250,8 +251,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       if (pumpTimer) { clearInterval(pumpTimer); pumpTimer = null; }
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
       const sid = activeSessionId;
+      const hangupBase = (activeBaseUrl || baseUrl || "").replace(/\\/+$/, "");
       let finalTotal = lastTotalBilledSec;
       activeSessionId = "";
+      activeBaseUrl = "";
       lastTotalBilledSec = 0;
       try { dc && dc.close(); } catch {}
       try { pc && pc.close(); } catch {}
@@ -259,9 +262,9 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       if (micStream) micStream.getTracks().forEach(t => t.stop());
       pc = dc = canvasStream = micStream = null;
       seen.clear();
-      if (sid && baseUrl) {
+      if (sid && hangupBase) {
         try {
-          const r = await fetch(baseUrl.replace(/\\/+$/, "") + "/v1/skydive/sessions/" + sid + "/hangup", {
+          const r = await fetch(hangupBase + "/v1/skydive/sessions/" + sid + "/hangup", {
             method: "POST",
             headers: { "Content-Type": "application/json", "Authorization": "Bearer " + apiKey },
             body: "{}"
@@ -308,17 +311,33 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         if (!canvas.captureStream) throw new Error("WebRTC media capture unavailable");
         canvasStream = canvas.captureStream(12);
 
-        const base = cfg.baseUrl.replace(/\\/+$/, "");
+        const candidates = Array.from(new Set(
+          [cfg.baseUrl].concat(Array.isArray(cfg.fallbackUrls) ? cfg.fallbackUrls : [])
+            .filter(Boolean)
+            .map(u => String(u).replace(/\\/+$/, ""))
+        ));
+        let base = candidates[0] || "";
         let iceServers = [];
-        try {
-          const iceResp = await fetch(base + "/v1/skydive/ice-servers", {
-            headers: { "Authorization": "Bearer " + cfg.apiKey }
-          });
-          if (iceResp.ok) {
-            const iceJson = await iceResp.json();
-            if (Array.isArray(iceJson.ice_servers)) iceServers = iceJson.ice_servers;
-          }
-        } catch {}
+        for (const cand of candidates) {
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 3500);
+            const iceResp = await fetch(cand + "/v1/skydive/ice-servers", {
+              headers: { "Authorization": "Bearer " + cfg.apiKey },
+              signal: ctrl.signal
+            });
+            clearTimeout(timer);
+            if (iceResp.ok || iceResp.status === 401 || iceResp.status === 403 || iceResp.status === 404) {
+              base = cand;
+              if (iceResp.ok) {
+                const iceJson = await iceResp.json();
+                if (Array.isArray(iceJson.ice_servers)) iceServers = iceJson.ice_servers;
+              }
+              break;
+            }
+          } catch {}
+        }
+        activeBaseUrl = base;
 
         if (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
           post("status", { text: "准备音频…" });

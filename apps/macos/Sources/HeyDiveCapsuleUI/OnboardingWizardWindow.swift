@@ -143,16 +143,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         p.hasShadow = true
         p.delegate = self
 
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.appearance = NSAppearance(named: .vibrantDark)
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 18
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        let effect = FrostedGlassView(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 18)
 
         stepBadgeLabel = NSTextField(labelWithString: "")
         stepBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)

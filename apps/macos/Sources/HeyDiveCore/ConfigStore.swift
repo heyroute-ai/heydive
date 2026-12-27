@@ -4,9 +4,25 @@ import CoreGraphics
 import Foundation
 
 public enum HeyDiveConfigStore {
-    public static let version = "0.2.3"
+    public static let version = "0.2.4"
     public static let bundleIdentifier = "ai.heyroute.heydive"
-    public static let defaultEndpoint = "https://heyroute.cn"
+    public static let defaultEndpoint = "https://cn.heydive.work"
+    public static let domesticSignalingPool: [String] = [
+        "https://cn.heydive.work",
+        "https://cn.heydive.shop",
+        "https://cn.heydive.icu",
+        "https://cn.heydive.fun",
+        "https://cn.nordunit.cloud"
+    ]
+
+    public static func fallbackEndpoints(primary: String) -> [String] {
+        let normPrimary = normalizeEndpoint(primary)
+        var out: [String] = [normPrimary]
+        for candidate in domesticSignalingPool where candidate != normPrimary {
+            out.append(candidate)
+        }
+        return out
+    }
 
     public static var primaryConfigDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
