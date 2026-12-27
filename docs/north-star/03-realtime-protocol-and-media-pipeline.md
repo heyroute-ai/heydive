@@ -7,7 +7,9 @@ This document specifies HeyDive's real-time media pipeline, WebRTC transport par
 ## 1. WebRTC Full-Duplex Media & Signaling
 
 ### 1.1 Signaling Handshake
-1. **ICE Server Discovery**: `GET /v1/realtime/ice-servers` with `Authorization: Bearer <API_KEY>` returns STUN/TURN server descriptors for optimal NAT traversal and direct relay routing.
+Exact endpoint paths and failover order live in the client transports: `apps/macos/Sources/HeyDiveMediaTransport/RealtimeSessionTransport.swift` and `apps/windows/src/transport.rs`.
+
+1. **ICE Server Discovery**: an authenticated `GET` (`Authorization: Bearer <API_KEY>`) returns STUN/TURN server descriptors for optimal NAT traversal and direct relay routing.
 2. **Offer Generation**:
    - Video transceiver: `H.264` (`packetization-mode=1`, `level-asymmetry-allowed=1`, hardware `profile-level-id`), adaptive resolution up to display native or `1440p` cap, default `30 FPS` (configurable fixed or dynamic frame rate, quality multiplier `1.00` default).
    - Audio transceiver: `48 kHz` stereo PCM encoded to Opus (`opusPacketMilliseconds` configurable; supports `sendrecv` when mic is active or `recvonly` when muted).
@@ -15,8 +17,8 @@ This document specifies HeyDive's real-time media pipeline, WebRTC transport par
 3. **Transport Tuning Flags**:
    - Enforces DTLS 1.3 (`WebRTC-ForceDtls13/Enabled`), SCTP Snap (`WebRTC-Sctp-Snap/Enabled`), ICE handshake DTLS (`WebRTC-IceHandshakeDtls/Enabled`), screenshare bandwidth probing (`WebRTC-ProbingScreenshareBwe`), and silence packet pacing (`WebRTC-Pacer-PadInSilence/Enabled`).
 4. **Session Creation & Heartbeat**:
-   - `POST /v1/realtime/sessions` (with wire-compatible `/v1/realtime/sd` fallback) exchanges the SDP Offer (`<= 10 MiB`) for the SDP Answer and `session_id`.
-   - Client sends periodic `POST /v1/realtime/sessions/:id/heartbeat` (default `15s`) and clean `POST /v1/realtime/sessions/:id/hangup` on disconnect; `HTTP 402/403` triggers graceful local media teardown and user notification.
+   - A `POST` exchanges the SDP Offer (`<= 10 MiB`) for the SDP Answer and `session_id`.
+   - Client sends heartbeats at the server-specified interval (default `10s`) and a clean hangup on disconnect; a heartbeat answered with `HTTP 401/402/403/404` triggers graceful local media teardown and user notification.
 
 ### 1.2 Seamless Display Switch & Stream Recovery
 - Switching target monitors updates the capture filter on the existing video track (or requests an immediate encoder keyframe) **without** tearing down the WebRTC signaling session.

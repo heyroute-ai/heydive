@@ -4,17 +4,17 @@
 
 **HeyDive** is an open-source, native, real-time desktop co-pilot for **macOS** and **Windows**.
 
-Unlike traditional screenshot-loop desktop agents that wait several seconds between static captures, HeyDive streams live desktop video and bidirectional voice over low-latency real-time transports (WebRTC & frame-stream adapters), draws live visual annotations directly on a **full-screen click-through transparent canvas**, and collaborates politely alongside your physical mouse and keyboard.
+Unlike traditional screenshot-loop desktop agents that wait several seconds between static captures, HeyDive streams live desktop video and bidirectional voice over low-latency real-time transports (WebRTC), draws live visual annotations directly on a **full-screen click-through transparent canvas**, and collaborates politely alongside your physical mouse and keyboard.
 
 ---
 
 ## Highlights
 
-- **Full-Screen Click-Through Annotation Canvas (`HeyDiveOverlayKit`)** — Zero-obstruction transparent overlay across displays (`ignoresMouseEvents` on macOS, `WS_EX_TRANSPARENT | WS_EX_LAYERED` on Windows) supporting freehand pen strokes, translucent highlighters, geometric primitives (`box`, `fill`, `line`, `arc`, `polyline`), frosted callout cards, and click ripples—excluded from screen capture by default to prevent recursive visual feedback.
+- **Full-Screen Click-Through Annotation Canvas (`HeyDiveOverlayKit`)** — Zero-obstruction transparent overlay on the primary display (`ignoresMouseEvents` on macOS, `WS_EX_TRANSPARENT | WS_EX_LAYERED` on Windows) supporting freehand pen strokes, translucent highlighters, geometric primitives (`box`, `fill`, `line`, `arc`, `polyline`), frosted callout cards, and click ripples—excluded from screen capture by default to prevent recursive visual feedback.
 - **Frosted Glass Floating Capsule (`HeyDiveCapsuleUI`)** — Lightweight, non-intrusive floating HUD bar with live voice activity feedback, instant text prompt entry, one-click permission onboarding, and global emergency stop (`Cmd+Shift+.` / `Ctrl+Shift+.` or double-`Esc`).
-- **Human-First Input Courtesy & Safety Guardrails (`HeyDiveInputEngine`)** — Monitors physical HID mouse and keyboard activity in real time; the moment you move your mouse or type, HeyDive yields control automatically (`Quiet Period`). High-risk targets (terminals, password managers, OS credential prompts) trigger an explicit approval shield.
-- **Low-Latency Realtime Media Pipeline (`HeyDiveMediaTransport`)** — Hardware-accelerated screen capture (`ScreenCaptureKit` on macOS, `Windows.Graphics.Capture` on Windows) paired with full-duplex WebRTC (`H.264` + `48 kHz Opus` + ordered `SCTP DataChannel`) and a frame-stream fallback for non-WebRTC models.
-- **Multi-Model Provider Architecture (`HeyDiveProviderCore`)** — Built natively for the **HeyRoute Realtime Gateway** (BYOK, zero-VPN direct connectivity) and designed to plug into Gemini Multimodal Live, OpenAI Realtime / Computer Use, Anthropic Computer Use, and local open-source VLMs (UI-TARS / Qwen-VL).
+- **Human-First Input Courtesy & Safety Guardrails (`HeyDiveInputEngine`)** — Monitors physical HID mouse and keyboard activity in real time; the moment you move your mouse or type, HeyDive yields control automatically (`Quiet Period`). Automated clicks and keystrokes aimed at high-risk targets (terminals, password managers, OS credential prompts) are blocked by default and flagged in the capsule.
+- **Low-Latency Realtime Media Pipeline (`HeyDiveMediaTransport`)** — Hardware-accelerated screen capture (`ScreenCaptureKit` on macOS, `DXGI Desktop Duplication` on Windows) paired with full-duplex WebRTC (`H.264` + `48 kHz Opus` + ordered `SCTP DataChannel`).
+- **Provider Architecture** — Ships with the **HeyRoute Realtime Gateway** (BYOK, zero-VPN direct connectivity). Adapters for Gemini Multimodal Live, OpenAI Realtime / Computer Use, Anthropic Computer Use, and local open-source VLMs (UI-TARS / Qwen-VL) are planned; see [`protocol/providers.md`](./protocol/providers.md).
 - **Zero-Echo Credential Hygiene** — API keys live in `0600` user-only local storage (`~/.config/heydive/credential.key`) and are never printed to terminal stdout, process argv, or logs.
 
 ---
@@ -26,12 +26,12 @@ heydive/
 ├── apps/
 │   ├── macos/                  # Native SwiftPM modular macOS client (macOS 14+)
 │   │   ├── HeyDiveCore         # Zero-echo 0600 config store, protocol models, --doctor CLI
-│   │   ├── HeyDiveOverlayKit   # Click-through multi-display transparent annotation canvas
+│   │   ├── HeyDiveOverlayKit   # Click-through transparent annotation canvas
 │   │   ├── HeyDiveInputEngine  # CGEvent executor, HID quiet-period courtesy, safety shield
 │   │   ├── HeyDiveMediaTransport # ScreenCaptureKit + WebRTC signaling & DataChannel bridge
-│   │   ├── HeyDiveCapsuleUI    # Frosted glass floating HUD & 3-permission onboarding
+│   │   ├── HeyDiveCapsuleUI    # Frosted glass floating HUD & permission onboarding
 │   │   └── HeyDiveApp          # Application bundle coordinator
-│   └── windows/                # Native Rust + Win32/WinRT Windows client workspace
+│   └── windows/                # Native Rust + Win32 Windows client workspace
 ├── protocol/
 │   ├── realtime-v1.schema.json # Canonical wire protocol schema (actions, canvas, tasks)
 │   └── providers.md            # Multi-model provider adapter specification

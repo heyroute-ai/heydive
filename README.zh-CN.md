@@ -4,17 +4,17 @@
 
 **HeyDive** 是一个面向 **macOS** 与 **Windows**（架构支持扩展至 Linux / 移动与远程设备）的**开源原生实时桌面协作 Agent 客户端**。
 
-不同于传统「截一张图 → 等待数秒 HTTP 请求 → 执行一次点击」的慢速回合制桌面 Agent，HeyDive 基于低延迟实时音视频与指令通道（WebRTC 全双工流与多模态帧流适配器），支持**实时看屏 + 双向语音对话**、在**全屏鼠标穿透透明画板**上同屏圈画批注，并通过**物理键鼠礼让引擎**与用户自然协同操作电脑。
+不同于传统「截一张图 → 等待数秒 HTTP 请求 → 执行一次点击」的慢速回合制桌面 Agent，HeyDive 基于低延迟实时音视频与指令通道（WebRTC 全双工流），支持**实时看屏 + 双向语音对话**、在**全屏鼠标穿透透明画板**上同屏圈画批注，并通过**物理键鼠礼让引擎**与用户自然协同操作电脑。
 
 ---
 
 ## 核心特性
 
-- **全屏鼠标穿透透明画板（`HeyDiveOverlayKit`）** — 覆盖多显示器的无边框全透明图层（macOS `ignoresMouseEvents = true`，Windows `WS_EX_TRANSPARENT | WS_EX_LAYERED`），100% 不阻挡用户正常鼠标点击；原生支持自由平滑画笔、半透明荧光笔、橡皮擦、几何图形（矩形 `box`、填充 `fill`、指示线 `line`、圆弧 `arc`、折线 `polyline`）、毛玻璃悬浮说明卡片与点击波纹，并默认开启录屏防递归隐身。
-- **毛玻璃悬浮胶囊（`HeyDiveCapsuleUI`）** — 轻量化顶置毛玻璃悬浮条，支持实时语音状态指示、快捷指令输入、三项系统权限一键跳转引导，以及全局紧急刹停快捷键（`⌘⇧.` / `Ctrl+Shift+.` 或双击 `Esc`）。
-- **人机礼让与高危安全护栏（`HeyDiveInputEngine`）** — 实时监测用户物理鼠标与键盘动作；用户一旦移动鼠标或敲击键盘，AI 立即自动退让指定静默期（`Quiet Period`），绝不抢夺光标；支持中英文/Unicode 稳定文本输入；当焦点位于终端、密码管理器或系统安全弹窗时自动挂起确认。
-- **原生实时媒体传输层（`HeyDiveMediaTransport`）** — 采用系统级零拷贝屏幕采集（macOS `ScreenCaptureKit`、Windows `Windows.Graphics.Capture`），对接 WebRTC（`H.264` + `48 kHz Opus` + 有序 `DataChannel`）与通用连续帧流降级通道。
-- **多模型统一适配器（`HeyDiveProviderCore`）** — 原生首发支持 **HeyRoute 实时网关**（自带 API Key 即插即用，国内免梯直连），并标准化抽象 Provider 接口以扩展接入 Gemini Multimodal Live、OpenAI Realtime / CUA、Anthropic Computer Use 及本地开源视觉操作模型（UI-TARS / Qwen-VL）。
+- **全屏鼠标穿透透明画板（`HeyDiveOverlayKit`）** — 覆盖主显示器的无边框全透明图层（macOS `ignoresMouseEvents = true`，Windows `WS_EX_TRANSPARENT | WS_EX_LAYERED`），100% 不阻挡用户正常鼠标点击；原生支持自由平滑画笔、半透明荧光笔、橡皮擦、几何图形（矩形 `box`、填充 `fill`、指示线 `line`、圆弧 `arc`、折线 `polyline`）、毛玻璃悬浮说明卡片与点击波纹，并默认开启录屏防递归隐身。
+- **毛玻璃悬浮胶囊（`HeyDiveCapsuleUI`）** — 轻量化顶置毛玻璃悬浮条，支持实时语音状态指示、快捷指令输入、系统权限一键跳转引导，以及全局紧急刹停快捷键（`⌘⇧.` / `Ctrl+Shift+.` 或双击 `Esc`）。
+- **人机礼让与高危安全护栏（`HeyDiveInputEngine`）** — 实时监测用户物理鼠标与键盘动作；用户一旦移动鼠标或敲击键盘，AI 立即自动退让指定静默期（`Quiet Period`），绝不抢夺光标；支持中英文/Unicode 稳定文本输入；当焦点位于终端、密码管理器或系统安全弹窗时，默认拦截自动点击与按键并在胶囊上提示。
+- **原生实时媒体传输层（`HeyDiveMediaTransport`）** — 采用系统级屏幕采集（macOS `ScreenCaptureKit`、Windows `DXGI Desktop Duplication`），对接 WebRTC（`H.264` + `48 kHz Opus` + 有序 `DataChannel`）。
+- **Provider 架构** — 当前接入 **HeyRoute 实时网关**（自带 API Key 即插即用，国内免梯直连）。Gemini Multimodal Live、OpenAI Realtime / CUA、Anthropic Computer Use 及本地开源视觉操作模型（UI-TARS / Qwen-VL）的适配器在规划中，见 [`protocol/providers.md`](./protocol/providers.md)。
 - **零回显密钥安全存储** — API Key 独立存储于 `0600` 仅当前用户可读的本地凭据文件（`~/.config/heydive/credential.key`），绝不在终端命令行或日志中明文回显。
 
 ---
