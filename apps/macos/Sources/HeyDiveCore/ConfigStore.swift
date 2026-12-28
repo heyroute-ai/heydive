@@ -3,6 +3,11 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
+public enum HeyDiveSessionMode: String {
+    case screen = "screen"
+    case voice = "voice"
+}
+
 public enum HeyDiveConfigStore {
     public static let version = "0.3.2"
     public static let bundleIdentifier = "ai.heyroute.heydive"
@@ -72,7 +77,7 @@ public enum HeyDiveConfigStore {
         if let qIdx = s.firstIndex(where: { $0 == "?" || $0 == "#" }) {
             s = String(s[..<qIdx])
         }
-        let suffixes = ["/v1/realtime/sd", "/realtime/sd", "/v1/skydive/sessions", "/skydive/sessions", "/v1"]
+        let suffixes = ["/v1/realtime/sd", "/realtime/sd", "/v1/skydive/sessions", "/skydive/sessions", "/v1/realtime", "/v1/live", "/v1"]
         var changed = true
         while changed {
             changed = false
@@ -129,14 +134,33 @@ public enum HeyDiveConfigStore {
         return ""
     }
 
-    public static func save(endpoint: String, apiKey: String, provider: String = "heyroute-realtime-v1") {
+    public static func loadMode() -> HeyDiveSessionMode {
+        for url in [configJSONURL, compatConfigJSONURL] {
+            if let data = try? Data(contentsOf: url),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let raw = obj["mode"] as? String,
+               let mode = HeyDiveSessionMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                return mode
+            }
+        }
+        return .screen
+    }
+
+    public static func saveMode(_ mode: HeyDiveSessionMode) {
+        let ep = loadEndpoint()
+        save(endpoint: ep, apiKey: "", provider: "heyroute-realtime-v1", mode: mode)
+    }
+
+    public static func save(endpoint: String, apiKey: String, provider: String = "heyroute-realtime-v1", mode: HeyDiveSessionMode? = nil) {
         let fm = FileManager.default
         let normEP = normalizeEndpoint(endpoint)
         let normKey = normalizeKey(apiKey)
+        let targetMode = mode ?? loadMode()
         try? fm.createDirectory(at: primaryConfigDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let payload: [String: Any] = [
             "endpoint": normEP,
-            "provider": provider
+            "provider": provider,
+            "mode": targetMode.rawValue
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
             try? jsonData.write(to: configJSONURL, options: .atomic)
@@ -164,15 +188,21 @@ public enum HeyDiveConfigStore {
             @unknown default: return "unknown"
             }
         }()
+        let mode = loadMode()
+        let wsBase = ep
+            .replacingOccurrences(of: "https://", with: "wss://")
+            .replacingOccurrences(of: "http://", with: "ws://")
         let report: [String: Any] = [
             "ok": true,
             "app": "HeyDive",
             "bundle_id": bundleIdentifier,
             "version": version,
             "provider": "heyroute-realtime-v1",
+            "mode": mode.rawValue,
             "endpoint": ep,
             "signaling_url": ep + "/v1/skydive/sessions",
             "realtime_sd_url": ep + "/v1/realtime/sd",
+            "realtime_ws_url": wsBase + "/v1/realtime?model=gpt-realtime",
             "credential_configured": hasKey,
             "credential_path": activeKeyPath,
             "log_path": HeyDiveLogger.logFileURL.path,

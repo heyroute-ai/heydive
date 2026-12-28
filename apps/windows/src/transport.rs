@@ -85,6 +85,7 @@ pub struct ConnectParams {
     pub api_key: String,
     pub mic_muted: Arc<AtomicBool>,
     pub effort: String,
+    pub mode: config::SessionMode,
 }
 
 #[derive(Clone)]
@@ -326,9 +327,201 @@ pub fn start_session(
     let done_task = Arc::clone(&done);
     rt.spawn(async move {
         let _guard = DoneSignalGuard(done_task);
-        run_session(params, cmd_rx, event_cb).await;
+        if params.mode == config::SessionMode::Voice {
+            run_voice_ws_session(params, cmd_rx, event_cb).await;
+        } else {
+            run_session(params, cmd_rx, event_cb).await;
+        }
     });
     RealtimeSessionHandle { cmd_tx, done }
+}
+
+fn to_ws_base(endpoint: &str) -> String {
+    let s = endpoint.trim().trim_end_matches('/');
+    if let Some(rest) = s.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        format!("ws://{}", rest)
+    } else {
+        format!("wss://{}", s)
+    }
+}
+
+async fn run_voice_ws_session(
+    params: ConnectParams,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionControl>,
+    emit: Arc<dyn Fn(TransportEvent) + Send + Sync>,
+) {
+    use base64::Engine as _;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let candidates = if params.fallback_urls.is_empty() {
+        config::fallback_endpoints(&params.base_url)
+    } else {
+        params.fallback_urls.clone()
+    };
+
+    emit(TransportEvent::Status("连接语音线路…".to_string()));
+    let mut connected_ws = None;
+    let mut last_err = "所有语音线路均不可达".to_string();
+
+    for cand in &candidates {
+        if check_cancelled(&mut cmd_rx) {
+            emit(TransportEvent::Disconnected {
+                session_id: String::new(),
+                total_billed_sec: 0,
+            });
+            return;
+        }
+        let ws_url = format!("{}/v1/realtime?model=gpt-realtime", to_ws_base(cand));
+        let Ok(mut req) = ws_url.into_client_request() else {
+            last_err = "无效的 WebSocket 地址".to_string();
+            continue;
+        };
+        if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", params.api_key)) {
+            req.headers_mut().insert("Authorization", v);
+        }
+        req.headers_mut()
+            .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("realtime"));
+
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        {
+            Ok(Ok((ws_stream, _))) => {
+                connected_ws = Some(ws_stream);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = e.to_string();
+            }
+            Err(_) => {
+                last_err = "连接超时".to_string();
+            }
+        }
+    }
+
+    let Some(ws_stream) = connected_ws else {
+        emit(TransportEvent::Error(last_err));
+        emit(TransportEvent::Disconnected {
+            session_id: String::new(),
+            total_billed_sec: 0,
+        });
+        return;
+    };
+
+    let (mut ws_write, mut ws_read) = ws_stream.split();
+    let notice_emit = Arc::clone(&emit);
+    let (audio, mut mic_rx) = AudioPipeline::start_pcm24k_mono(
+        Arc::clone(&params.mic_muted),
+        Arc::new(move |msg| notice_emit(TransportEvent::Notice(msg))),
+    );
+
+    let init_msg = json!({
+        "type": "session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "output_audio_format": "pcm16"
+        }
+    });
+    let _ = ws_write.send(Message::Text(init_msg.to_string().into())).await;
+
+    let mut session_id = String::new();
+    let b64 = base64::engine::general_purpose::STANDARD;
+
+    loop {
+        tokio::select! {
+            ctrl = cmd_rx.recv() => {
+                match ctrl {
+                    Some(SessionControl::SendText(text)) => {
+                        let ev = json!({
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{ "type": "input_text", "text": text }]
+                            }
+                        });
+                        if ws_write.send(Message::Text(ev.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(SessionControl::Disconnect) | None => {
+                        let _ = ws_write.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Some(SessionControl::AckCommands { .. }) => {}
+                }
+            }
+            mic_opt = mic_rx.recv() => {
+                let Some(chunk) = mic_opt else { continue };
+                let ev = json!({
+                    "type": "input_audio_buffer.append",
+                    "audio": b64.encode(chunk),
+                });
+                if ws_write.send(Message::Text(ev.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
+            msg_opt = ws_read.next() => {
+                let Some(Ok(msg)) = msg_opt else { break };
+                let Message::Text(txt) = msg else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                match ev_type {
+                    "session.created" => {
+                        if let Some(id) = val.pointer("/session/id").and_then(|v| v.as_str()) {
+                            session_id = id.to_string();
+                        }
+                        emit(TransportEvent::SessionCreated {
+                            session_id: session_id.clone(),
+                            heartbeat_sec: 10,
+                            initial_billed_sec: 10,
+                        });
+                        emit(TransportEvent::DataChannelOpen);
+                        emit(TransportEvent::Ready);
+                    }
+                    "response.audio.delta" | "response.output_audio.delta" => {
+                        let raw_b64 = val
+                            .get("delta")
+                            .or_else(|| val.get("audio"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Ok(pcm) = b64.decode(raw_b64) {
+                            audio.push_pcm24k_mono(&pcm);
+                        }
+                    }
+                    "input_audio_buffer.speech_started" => {
+                        audio.clear_playback_buffer();
+                        emit(TransportEvent::AudioClear);
+                    }
+                    "error" => {
+                        let em = val
+                            .pointer("/error/message")
+                            .or_else(|| val.pointer("/error/code"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("语音会话异常");
+                        emit(TransportEvent::Error(em.to_string()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    audio.stop();
+    emit(TransportEvent::Disconnected {
+        session_id,
+        total_billed_sec: 0,
+    });
 }
 
 async fn run_session(

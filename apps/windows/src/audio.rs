@@ -370,6 +370,163 @@ impl AudioPipeline {
         }
     }
 
+    pub fn push_pcm24k_mono(&self, pcm_le_bytes: &[u8]) {
+        if self.stop_flag.load(Ordering::Relaxed) || pcm_le_bytes.len() < 2 {
+            return;
+        }
+        let samples_24k: Vec<f32> = pcm_le_bytes
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect();
+        let stereo_48k = resample_to_48k_stereo(&samples_24k, 1, 24_000);
+        let mut pb = self.playback_buf.lock().unwrap_or_else(|e| e.into_inner());
+        if pb.len() + stereo_48k.len() > MAX_PLAYBACK_SAMPLES {
+            let drop_n = (pb.len() + stereo_48k.len()).saturating_sub(MAX_PLAYBACK_SAMPLES);
+            let to_drain = drop_n.min(pb.len());
+            pb.drain(..to_drain);
+        }
+        pb.extend(stereo_48k);
+    }
+
+    pub fn start_pcm24k_mono(
+        mic_muted: Arc<AtomicBool>,
+        on_notice: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let playback_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+            OPUS_STEREO_FRAME_LEN * 8,
+        )));
+        let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>(MIC_QUEUE_CAPACITY);
+        let mut streams = Vec::new();
+        let host = cpal::default_host();
+
+        if let Some(input_dev) = host.default_input_device() {
+            if let Ok(default_cfg) = input_dev.default_input_config() {
+                let in_rate = default_cfg.sample_rate().0;
+                let in_ch = default_cfg.channels() as usize;
+                let cfg: StreamConfig = default_cfg.clone().into();
+                let acc = Arc::new(Mutex::new(Vec::<u8>::with_capacity(960 * 4)));
+                let stop_in = Arc::clone(&stop_flag);
+                let muted_in = Arc::clone(&mic_muted);
+                let tx_in = pcm_tx.clone();
+                let push_f32 = move |samples: &[f32]| {
+                    if stop_in.load(Ordering::Relaxed) || muted_in.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let pcm24 = resample_to_24k_mono_i16_le(samples, in_ch, in_rate);
+                    let mut buf = acc.lock().unwrap_or_else(|e| e.into_inner());
+                    buf.extend_from_slice(&pcm24);
+                    while buf.len() >= 960 {
+                        let chunk: Vec<u8> = buf.drain(..960).collect();
+                        let _ = tx_in.try_send(chunk);
+                    }
+                };
+                let stream_res = match default_cfg.sample_format() {
+                    SampleFormat::F32 => input_dev.build_input_stream(
+                        &cfg,
+                        move |data: &[f32], _| push_f32(data),
+                        |err| logger::warn("audio.voice_mic_err", &[("error", &err.to_string())]),
+                        None,
+                    ),
+                    SampleFormat::I16 => input_dev.build_input_stream(
+                        &cfg,
+                        move |data: &[i16], _| {
+                            let f: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                            push_f32(&f);
+                        },
+                        |err| logger::warn("audio.voice_mic_err", &[("error", &err.to_string())]),
+                        None,
+                    ),
+                    SampleFormat::U16 => input_dev.build_input_stream(
+                        &cfg,
+                        move |data: &[u16], _| {
+                            let f: Vec<f32> =
+                                data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                            push_f32(&f);
+                        },
+                        |err| logger::warn("audio.voice_mic_err", &[("error", &err.to_string())]),
+                        None,
+                    ),
+                    _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+                };
+                if let Ok(stream) = stream_res {
+                    if stream.play().is_ok() {
+                        streams.push(SendStream(stream));
+                    }
+                }
+            } else {
+                on_notice("无法读取麦克风配置".to_string());
+            }
+        } else {
+            on_notice("未检测到可用麦克风".to_string());
+        }
+
+        if let Some(output_dev) = host.default_output_device() {
+            if let Ok(default_cfg) = output_dev.default_output_config() {
+                let out_rate = default_cfg.sample_rate().0;
+                let out_ch = default_cfg.channels() as usize;
+                let cfg: StreamConfig = default_cfg.clone().into();
+                let pb = Arc::clone(&playback_buf);
+                let stop_out = Arc::clone(&stop_flag);
+                let step = (OPUS_SAMPLE_RATE as f64) / (out_rate.max(1) as f64);
+                let mut fill = move |out: &mut [f32]| {
+                    if stop_out.load(Ordering::Relaxed) {
+                        out.fill(0.0);
+                        return;
+                    }
+                    let mut guard = pb.lock().unwrap_or_else(|e| e.into_inner());
+                    let frames = out.len() / out_ch.max(1);
+                    let mut consumed = 0usize;
+                    for fi in 0..frames {
+                        let idx = ((fi as f64) * step) as usize;
+                        let bi = idx * 2;
+                        let (l, r) = if bi + 1 < guard.len() {
+                            consumed = bi + 2;
+                            (guard[bi], guard[bi + 1])
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let o = fi * out_ch;
+                        if out_ch >= 2 {
+                            out[o] = l;
+                            out[o + 1] = r;
+                            for c in 2..out_ch {
+                                out[o + c] = 0.0;
+                            }
+                        } else if out_ch == 1 {
+                            out[o] = (l + r) * 0.5;
+                        }
+                    }
+                    let drain = consumed.min(guard.len());
+                    if drain > 0 {
+                        guard.drain(..drain);
+                    }
+                };
+                if let Ok(stream) = output_dev.build_output_stream(
+                    &cfg,
+                    move |data: &mut [f32], _| fill(data),
+                    |err| logger::warn("audio.voice_out_err", &[("error", &err.to_string())]),
+                    None,
+                ) {
+                    if stream.play().is_ok() {
+                        streams.push(SendStream(stream));
+                    }
+                }
+            }
+        }
+
+        (
+            Self {
+                stop_flag,
+                playback_buf,
+                opus_decoder: Mutex::new(None),
+                mic_tx: Mutex::new(None),
+                _streams: Mutex::new(streams),
+            },
+            pcm_rx,
+        )
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.clear_playback_buffer();
@@ -386,6 +543,32 @@ impl Drop for AudioPipeline {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn resample_to_24k_mono_i16_le(input: &[f32], in_ch: usize, in_rate: u32) -> Vec<u8> {
+    if in_ch == 0 || in_rate == 0 || input.is_empty() {
+        return Vec::new();
+    }
+    let in_frames = input.len() / in_ch;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    let max_idx = in_frames.saturating_sub(1);
+    let out_frames = ((in_frames as u64 * 24_000u64) / in_rate as u64).max(1) as usize;
+    let ratio = (in_rate as f64) / 24_000.0;
+    let mut out = Vec::with_capacity(out_frames * 2);
+    for of in 0..out_frames {
+        let idx = (((of as f64) * ratio).floor() as usize).min(max_idx);
+        let base = idx * in_ch;
+        let mut mono = 0.0f32;
+        for ch in 0..in_ch {
+            mono += input[base + ch];
+        }
+        mono = (mono / in_ch as f32).clamp(-1.0, 1.0);
+        let sample = (mono * 32767.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }
 
 fn resample_to_48k_stereo(input: &[f32], in_ch: usize, in_rate: u32) -> Vec<f32> {

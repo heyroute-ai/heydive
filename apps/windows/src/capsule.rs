@@ -91,6 +91,8 @@ mod win32_capsule {
     const WM_SAFETY_TOAST: u32 = 0x8000 + 32;
     const WM_REMOTE_HANGUP: u32 = 0x8000 + 33;
 
+    const MENU_MODE_SCREEN: usize = 1009;
+    const MENU_MODE_VOICE: usize = 1010;
     const MENU_ALLOW_INPUT: usize = 1001;
     const MENU_GUARD_HIGH_RISK: usize = 1002;
     const MENU_CLEAR_CANVAS: usize = 1003;
@@ -148,6 +150,7 @@ mod win32_capsule {
         is_connecting: bool,
         connecting_label: String,
         mic_muted: Arc<AtomicBool>,
+        session_mode: config::SessionMode,
         allow_input: bool,
         guard_high_risk: bool,
         active_session_id: String,
@@ -221,7 +224,11 @@ mod win32_capsule {
                 (label, OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), true)
             } else {
                 (
-                    "HeyDive".to_string(),
+                    if self.session_mode == config::SessionMode::Voice {
+                        "HeyDive · 语音".to_string()
+                    } else {
+                        "HeyDive".to_string()
+                    },
                     OverlayColor::rgba(1.0, 1.0, 1.0, 0.48),
                     false,
                 )
@@ -799,6 +806,29 @@ mod win32_capsule {
                 let Ok(menu) = CreatePopupMenu() else { return };
                 let _ = AppendMenuW(
                     menu,
+                    MF_STRING
+                        | if self.session_mode == config::SessionMode::Screen {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    MENU_MODE_SCREEN,
+                    w!("模式：看屏协作"),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING
+                        | if self.session_mode == config::SessionMode::Voice {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    MENU_MODE_VOICE,
+                    w!("模式：纯语音对话（免录屏）"),
+                );
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    menu,
                     MF_STRING | if self.allow_input { MF_CHECKED } else { MF_UNCHECKED },
                     MENU_ALLOW_INPUT,
                     w!("允许键鼠协同操作"),
@@ -840,6 +870,26 @@ mod win32_capsule {
                 let _ = DestroyMenu(menu);
 
                 match cmd.0 as usize {
+                    MENU_MODE_SCREEN | MENU_MODE_VOICE => {
+                        let next_mode = if cmd.0 as usize == MENU_MODE_VOICE {
+                            config::SessionMode::Voice
+                        } else {
+                            config::SessionMode::Screen
+                        };
+                        if self.session_mode != next_mode {
+                            if self.is_connected || self.is_connecting {
+                                self.emergency_stop("mode_switch");
+                            }
+                            self.session_mode = next_mode;
+                            let _ = config::save_mode(next_mode);
+                            let label = if next_mode == config::SessionMode::Voice {
+                                "已切至纯语音"
+                            } else {
+                                "已切至看屏"
+                            };
+                            self.show_toast(label, OverlayColor::rgba(0.25, 0.76, 0.98, 1.0), 1600);
+                        }
+                    }
                     MENU_ALLOW_INPUT => {
                         self.allow_input = !self.allow_input;
                         logger::info(
@@ -955,6 +1005,7 @@ mod win32_capsule {
                 api_key,
                 mic_muted: Arc::clone(&self.mic_muted),
                 effort: "low".to_string(),
+                mode: self.session_mode,
             };
             let handle = transport::start_session(self.rt.handle(), params, cb);
             self.session = Some(handle);
@@ -1511,6 +1562,7 @@ mod win32_capsule {
                 is_connecting: false,
                 connecting_label: String::new(),
                 mic_muted: Arc::new(AtomicBool::new(false)),
+                session_mode: config::load_config().mode,
                 allow_input: true,
                 guard_high_risk: true,
                 active_session_id: String::new(),

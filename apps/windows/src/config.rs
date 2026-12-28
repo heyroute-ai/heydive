@@ -15,10 +15,20 @@ pub const DOMESTIC_SIGNALING_POOL: &[&str] = &[
     "https://cn.nordunit.cloud",
 ];
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionMode {
+    #[default]
+    Screen,
+    Voice,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeyDiveConfig {
     pub endpoint: String,
     pub provider: String,
+    #[serde(default)]
+    pub mode: SessionMode,
 }
 
 impl Default for HeyDiveConfig {
@@ -26,6 +36,7 @@ impl Default for HeyDiveConfig {
         Self {
             endpoint: DEFAULT_ENDPOINT.to_string(),
             provider: DEFAULT_PROVIDER.to_string(),
+            mode: SessionMode::Screen,
         }
     }
 }
@@ -108,6 +119,8 @@ pub fn normalize_endpoint(raw: &str) -> String {
         "/realtime/sd",
         "/v1/skydive/sessions",
         "/skydive/sessions",
+        "/v1/realtime",
+        "/v1/live",
         "/v1",
     ];
     let mut changed = true;
@@ -181,6 +194,7 @@ pub fn load_config() -> HeyDiveConfig {
                     return HeyDiveConfig {
                         endpoint: normalize_endpoint(ep),
                         provider: DEFAULT_PROVIDER.to_string(),
+                        mode: SessionMode::Screen,
                     };
                 }
             }
@@ -223,6 +237,17 @@ pub fn active_credential_path() -> PathBuf {
 
 pub fn has_credential() -> bool {
     !load_api_key().is_empty()
+}
+
+pub fn save_mode(mode: SessionMode) -> std::io::Result<()> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    let mut cfg = load_config();
+    cfg.mode = mode;
+    let cfg_path = dir.join("config.json");
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(cfg_path, json)
 }
 
 pub fn save_credentials(endpoint: Option<&str>, api_key: &str) -> std::io::Result<()> {

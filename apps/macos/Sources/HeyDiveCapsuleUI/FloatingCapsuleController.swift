@@ -85,6 +85,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private var isConnected = false
     private var isConnecting = false
+    private var currentMode: HeyDiveSessionMode = HeyDiveConfigStore.loadMode()
     private var readySeen = false
     private var pendingTerminate = false
     private var terminateReplied = false
@@ -433,7 +434,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             setDotBreathing(enabled: false, color: .white)
             statusDotView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
-            statusLabel.stringValue = "HeyDive"
+            statusLabel.stringValue = currentMode == .voice ? "HeyDive · 语音" : "HeyDive"
         }
     }
 
@@ -545,6 +546,18 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func onShowOverflowMenu() {
         let menu = NSMenu()
 
+        let screenModeItem = NSMenuItem(title: "模式：看屏协作", action: #selector(onSelectScreenMode), keyEquivalent: "")
+        screenModeItem.target = self
+        screenModeItem.state = currentMode == .screen ? .on : .off
+        menu.addItem(screenModeItem)
+
+        let voiceModeItem = NSMenuItem(title: "模式：纯语音对话（免录屏）", action: #selector(onSelectVoiceMode), keyEquivalent: "")
+        voiceModeItem.target = self
+        voiceModeItem.state = currentMode == .voice ? .on : .off
+        menu.addItem(voiceModeItem)
+
+        menu.addItem(.separator())
+
         let inputItem = NSMenuItem(title: "允许键鼠协同操作", action: #selector(onToggleAllowInputMenu), keyEquivalent: "")
         inputItem.target = self
         inputItem.state = allowInputControl ? .on : .off
@@ -590,6 +603,30 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
         let pt = NSPoint(x: 0, y: -6)
         menu.popUp(positioning: nil, at: pt, in: menuBtn)
+    }
+
+    @objc private func onSelectScreenMode() {
+        switchSessionMode(.screen)
+    }
+
+    @objc private func onSelectVoiceMode() {
+        switchSessionMode(.voice)
+    }
+
+    private func switchSessionMode(_ mode: HeyDiveSessionMode) {
+        guard currentMode != mode else { return }
+        if isConnected || isConnecting {
+            emergencyStop(reason: "mode_switch")
+        }
+        currentMode = mode
+        HeyDiveConfigStore.saveMode(mode)
+        HeyDiveLogger.info("session.mode_switched", fields: ["mode": mode.rawValue])
+        refreshRestingStatusDisplay()
+        showTemporaryStatus(
+            mode == .voice ? "已切至纯语音" : "已切至看屏",
+            dotColor: NSColor(calibratedRed: 0.25, green: 0.76, blue: 0.98, alpha: 1),
+            duration: 1.6
+        )
     }
 
     @objc private func onToggleAllowInputMenu() {
@@ -679,10 +716,11 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         let apiKey = HeyDiveConfigStore.loadAPIKey()
         let hasScreen = HeyDivePermissionManager.hasScreenPermission(verifiedInSession: screenCaptureVerified)
-        if apiKey.isEmpty || !hasScreen {
+        if apiKey.isEmpty || (currentMode == .screen && !hasScreen) {
             HeyDiveLogger.info("session.connect_gated_by_onboarding", fields: [
                 "has_key": !apiKey.isEmpty,
-                "has_screen": hasScreen
+                "has_screen": hasScreen,
+                "mode": currentMode.rawValue
             ])
             wizardWindow.present(connectAfterFinish: true, forceEditCredentials: apiKey.isEmpty)
             return
@@ -838,6 +876,23 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             guard stillActiveAfterMic else { return }
 
             let canUseMic = (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+            if self.currentMode == .voice {
+                await MainActor.run {
+                    guard self.connectAttemptSeq == attemptSeq && self.isConnecting else { return }
+                    self.transport.connect(
+                        baseUrl: baseUrl,
+                        fallbackUrls: HeyDiveConfigStore.fallbackEndpoints(primary: baseUrl),
+                        apiKey: apiKey,
+                        enableMic: canUseMic,
+                        muted: self.isMicMuted,
+                        effort: "low",
+                        width: 0,
+                        height: 0,
+                        mode: "voice"
+                    )
+                }
+                return
+            }
             do {
                 try await capturer.startCapture()
                 let shouldConnect = await MainActor.run { () -> Bool in
@@ -853,7 +908,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         muted: self.isMicMuted,
                         effort: "low",
                         width: self.capturer.captureWidth,
-                        height: self.capturer.captureHeight
+                        height: self.capturer.captureHeight,
+                        mode: "screen"
                     )
                     return true
                 }

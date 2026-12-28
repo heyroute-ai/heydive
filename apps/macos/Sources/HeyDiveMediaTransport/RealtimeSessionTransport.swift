@@ -98,7 +98,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
     }
 
-    public func connect(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int) {
+    public func connect(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int, mode: String = "screen") {
         let cfg: [String: Any] = [
             "baseUrl": baseUrl,
             "fallbackUrls": fallbackUrls,
@@ -107,7 +107,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             "muted": muted,
             "effort": effort,
             "width": width,
-            "height": height
+            "height": height,
+            "mode": mode
         ]
         if let data = try? JSONSerialization.data(withJSONObject: cfg),
            let jsonStr = String(data: data, encoding: .utf8) {
@@ -329,22 +330,176 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       });
     }
 
+    let activeSessionMode = { value: "screen" };
+    let voiceWs = null, voiceAudioCtx = null, voiceProcNode = null, voiceSourceNode = null, voiceNextPlayTime = 0;
+    const voiceActiveSources = new Set();
+
+    function float32ToPCM16Base64(float32) {
+      const buf = new ArrayBuffer(float32.length * 2);
+      const view = new DataView(buf);
+      for (let i = 0; i < float32.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32[i]));
+        view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    }
+
+    function playPCM16Base64(b64) {
+      if (!b64 || !voiceAudioCtx) return;
+      const bin = atob(b64);
+      const len = Math.floor(bin.length / 2);
+      if (len <= 0) return;
+      const out = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        let v = (bin.charCodeAt(i * 2 + 1) << 8) | bin.charCodeAt(i * 2);
+        if (v >= 0x8000) v -= 0x10000;
+        out[i] = v / 32768;
+      }
+      const buf = voiceAudioCtx.createBuffer(1, len, 24000);
+      buf.getChannelData(0).set(out);
+      const src = voiceAudioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(voiceAudioCtx.destination);
+      const startAt = Math.max(voiceAudioCtx.currentTime + 0.02, voiceNextPlayTime);
+      src.start(startAt);
+      voiceNextPlayTime = startAt + buf.duration;
+      voiceActiveSources.add(src);
+      src.onended = () => voiceActiveSources.delete(src);
+    }
+
+    function clearVoicePlayback() {
+      voiceActiveSources.forEach(src => { try { src.stop(); } catch {} });
+      voiceActiveSources.clear();
+      voiceNextPlayTime = voiceAudioCtx ? voiceAudioCtx.currentTime : 0;
+    }
+
+    function cleanupVoiceMode() {
+      clearVoicePlayback();
+      if (voiceProcNode) { try { voiceProcNode.disconnect(); } catch {} voiceProcNode.onaudioprocess = null; voiceProcNode = null; }
+      if (voiceSourceNode) { try { voiceSourceNode.disconnect(); } catch {} voiceSourceNode = null; }
+      if (voiceWs) { try { voiceWs.close(); } catch {} voiceWs = null; }
+      if (voiceAudioCtx) { try { voiceAudioCtx.close(); } catch {} voiceAudioCtx = null; }
+    }
+
+    function toWsBase(ep) {
+      return String(ep || "").replace(/\\/+$/, "").replace(/^https:\\/\\//i, "wss://").replace(/^http:\\/\\//i, "ws://");
+    }
+
+    async function connectVoiceMode(cfg, mySeq) {
+      activeSessionMode.value = "voice";
+      micMuted = !!cfg.muted;
+      const sigOrder = [];
+      for (const ep of [cfg.baseUrl, ...(cfg.fallbackUrls || [])]) {
+        const clean = String(ep || "").replace(/\\/+$/, "");
+        if (clean && !sigOrder.includes(clean)) sigOrder.push(clean);
+      }
+      let openedWs = null, chosenBase = "", lastErr = "所有语音线路均不可达";
+      const subprotocols = ["realtime", "openai-insecure-api-key." + cfg.apiKey, "openai-beta.realtime-v1"];
+      for (const cand of sigOrder) {
+        if (isStale(mySeq)) return;
+        try {
+          const wsUrl = toWsBase(cand) + "/v1/realtime?model=gpt-realtime";
+          const ws = new WebSocket(wsUrl, subprotocols);
+          await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("connect_timeout")); }, 8000);
+            ws.onopen = () => { clearTimeout(timer); resolve(); };
+            ws.onerror = () => { clearTimeout(timer); reject(new Error("ws_error")); };
+          });
+          openedWs = ws;
+          chosenBase = cand;
+          break;
+        } catch (err) {
+          lastErr = (err && err.message) || String(err);
+        }
+      }
+      if (!openedWs) throw new Error(lastErr);
+      if (isStale(mySeq)) { try { openedWs.close(); } catch {} return; }
+      voiceWs = openedWs;
+      activeBaseUrl = chosenBase;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      voiceAudioCtx = new AudioCtx({ sampleRate: 24000 });
+      if (voiceAudioCtx.state === "suspended") { try { await voiceAudioCtx.resume(); } catch {} }
+      if (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
+          micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          micStream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
+          voiceSourceNode = voiceAudioCtx.createMediaStreamSource(micStream);
+          voiceProcNode = voiceAudioCtx.createScriptProcessor(2048, 1, 1);
+          voiceProcNode.onaudioprocess = ev => {
+            if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN || micMuted) return;
+            const raw = ev.inputBuffer.getChannelData(0);
+            const ratio = voiceAudioCtx.sampleRate / 24000;
+            const out = ratio === 1 ? raw : (() => {
+              const n = Math.max(1, Math.floor(raw.length / ratio));
+              const dst = new Float32Array(n);
+              for (let i = 0; i < n; i++) dst[i] = raw[Math.min(raw.length - 1, Math.floor(i * ratio))];
+              return dst;
+            })();
+            voiceWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: float32ToPCM16Base64(out) }));
+          };
+          voiceSourceNode.connect(voiceProcNode);
+          voiceProcNode.connect(voiceAudioCtx.destination);
+          post("mic_status", { available: true, reason: "ok" });
+        } catch {
+          post("mic_status", { available: false, reason: "denied" });
+        }
+      }
+
+      openedWs.onmessage = ev => {
+        if (isStale(mySeq)) return;
+        let msg = null;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (!msg || !msg.type) return;
+        if (msg.type === "session.created") {
+          activeSessionId = (msg.session && msg.session.id) || "";
+          post("session_meta", { sessionId: activeSessionId, heartbeatSec: 10, initialBilledSec: 10 });
+          post("dc_open");
+          post("ready");
+        } else if (msg.type === "response.audio.delta" || msg.type === "response.output_audio.delta") {
+          playPCM16Base64(msg.delta || msg.audio);
+        } else if (msg.type === "input_audio_buffer.speech_started") {
+          clearVoicePlayback();
+        } else if (msg.type === "error") {
+          const em = (msg.error && (msg.error.message || msg.error.code)) || "语音会话异常";
+          post("error", { message: em });
+          window.heydiveDisconnect(chosenBase, cfg.apiKey, true);
+        }
+      };
+      openedWs.onclose = () => {
+        if (isStale(mySeq)) return;
+        window.heydiveDisconnect(chosenBase, cfg.apiKey, true);
+      };
+      openedWs.send(JSON.stringify({
+        type: "session.update",
+        session: { input_audio_format: "pcm16", output_audio_format: "pcm16" }
+      }));
+    }
+
     window.heydiveDisconnect = async function(baseUrl, apiKey, skipHangup = false) {
       connectSeq++;
       if (pumpTimer) { clearInterval(pumpTimer); pumpTimer = null; }
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
       hbFailCount = 0;
+      const wasVoice = activeSessionMode.value === "voice";
+      cleanupVoiceMode();
       const sid = activeSessionId;
       const hangupBase = (activeBaseUrl || baseUrl || "").replace(/\\/+$/, "");
       let finalTotal = lastTotalBilledSec;
       activeSessionId = "";
       activeBaseUrl = "";
       lastTotalBilledSec = 0;
+      activeSessionMode.value = "screen";
       const oldPc = pc, oldDc = dc, oldCanvas = canvasStream, oldMic = micStream;
       pc = dc = canvasStream = micStream = null;
       seen.clear();
       cleanupLocalMedia(oldPc, oldDc, oldCanvas, oldMic);
-      if (sid && hangupBase && !skipHangup) {
+      if (!wasVoice && sid && hangupBase && !skipHangup) {
         const settled = await hangupSession(hangupBase, sid, apiKey);
         if (typeof settled === "number") finalTotal = settled;
       }
@@ -383,6 +538,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         post("notice", { message: "文本超限" });
         return;
       }
+      if (activeSessionMode.value === "voice" && voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+        voiceWs.send(JSON.stringify({
+          type: "conversation.item.create",
+          item: { type: "message", role: "user", content: [{ type: "input_text", text: s }] }
+        }));
+        return;
+      }
       safeDcSend("text", {
         event_id: evtId(),
         type: "input.text.append",
@@ -417,6 +579,11 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       };
 
       try {
+        if (cfg && cfg.mode === "voice") {
+          await connectVoiceMode(cfg, mySeq);
+          return;
+        }
+        activeSessionMode.value = "screen";
         micMuted = !!cfg.muted;
         canvas.width = cfg.width || 1440;
         canvas.height = cfg.height || 900;
