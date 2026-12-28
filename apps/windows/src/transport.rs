@@ -2,6 +2,7 @@ use crate::audio::AudioPipeline;
 use crate::capture::ScreenCapturePipeline;
 use crate::config;
 use crate::logger;
+use crate::video::{self, VideoControl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -28,6 +29,8 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::stats::StatsReportType;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -35,6 +38,11 @@ const MAX_DC_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_USER_TEXT_BYTES: usize = 8 * 1024;
 const ICE_DISCONNECT_GRACE_SECS: u64 = 6;
 const HEARTBEAT_CONSECUTIVE_FAIL_LIMIT: u32 = 3;
+/// Some UDP flows to the relay are black-holed. A new attempt uses new local and relay ports, and
+/// a session that never became ready is not billed, so reconnecting is free for the user.
+const MAX_TRANSPORT_ATTEMPTS: u32 = 3;
+const RETRY_READY_TIMEOUT_SECS: u64 = 10;
+const FINAL_READY_TIMEOUT_SECS: u64 = 25;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBootstrapRequest {
@@ -110,6 +118,12 @@ impl Drop for DoneSignalGuard {
         *finished = true;
         cvar.notify_all();
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionOutcome {
+    Finished,
+    RetryTransport,
 }
 
 enum AbortSignal {
@@ -326,16 +340,30 @@ pub fn start_session(
     let done_task = Arc::clone(&done);
     rt.spawn(async move {
         let _guard = DoneSignalGuard(done_task);
-        run_session(params, cmd_rx, event_cb).await;
+        let mut cmd_rx = cmd_rx;
+        let mut attempt = 1;
+        while run_session(&params, &mut cmd_rx, Arc::clone(&event_cb), attempt).await
+            == SessionOutcome::RetryTransport
+        {
+            attempt += 1;
+            event_cb(TransportEvent::Status("换线重连…".to_string()));
+        }
     });
     RealtimeSessionHandle { cmd_tx, done }
 }
 
 async fn run_session(
-    params: ConnectParams,
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionControl>,
+    params: &ConnectParams,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionControl>,
     emit: Arc<dyn Fn(TransportEvent) + Send + Sync>,
-) {
+    attempt: u32,
+) -> SessionOutcome {
+    let can_retry = attempt < MAX_TRANSPORT_ATTEMPTS;
+    let ready_seen = Arc::new(AtomicBool::new(false));
+    // While a retry is still possible, a dying transport is not the UI's business: it would
+    // otherwise stop the whole call. `muted` silences the teardown of an abandoned attempt.
+    let muted = Arc::new(AtomicBool::new(false));
+    let emit = gated_emitter(emit, Arc::clone(&muted), Arc::clone(&ready_seen), can_retry);
     let http = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(4))
@@ -348,7 +376,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
 
@@ -370,12 +398,12 @@ async fn run_session(
     let mut ice_discovered = false;
 
     for cand in &candidates {
-        if check_cancelled(&mut cmd_rx) {
+        if check_cancelled(cmd_rx) {
             emit(TransportEvent::Disconnected {
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
         let ice_url = format!("{}/v1/skydive/ice-servers", cand.trim_end_matches('/'));
         let req = http
@@ -392,7 +420,7 @@ async fn run_session(
                         session_id: String::new(),
                         total_billed_sec: 0,
                     });
-                    return;
+                    return SessionOutcome::Finished;
                 }
                 if code == 402 {
                     emit(TransportEvent::Error("账户余额不足 (402)".to_string()));
@@ -400,7 +428,7 @@ async fn run_session(
                         session_id: String::new(),
                         total_billed_sec: 0,
                     });
-                    return;
+                    return SessionOutcome::Finished;
                 }
                 if code == 403 {
                     let body_txt = resp.text().await.unwrap_or_default();
@@ -414,7 +442,7 @@ async fn run_session(
                         session_id: String::new(),
                         total_billed_sec: 0,
                     });
-                    return;
+                    return SessionOutcome::Finished;
                 }
                 if is_retryable_status(code) {
                     logger::warn(
@@ -445,7 +473,7 @@ async fn run_session(
                                 session_id: String::new(),
                                 total_billed_sec: 0,
                             });
-                            return;
+                            return SessionOutcome::Finished;
                         }
                         ice_servers = parse_ice_servers(&json_val);
                         if let Some(hb) = json_val
@@ -489,15 +517,15 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
-    if check_cancelled(&mut cmd_rx) {
+    if check_cancelled(cmd_rx) {
         emit(TransportEvent::Disconnected {
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     // 2. Build pure-Rust WebRTC PeerConnection
@@ -508,7 +536,7 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     let mut registry = Registry::new();
@@ -520,7 +548,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
 
@@ -550,7 +578,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
 
@@ -566,9 +594,11 @@ async fn run_session(
         "mic".to_owned(),
         "heydive".to_owned(),
     ));
-    if let Err(e) = pc
+    let audio_sender = pc
         .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
-        .await
+        .await;
+    if let Err(e) = audio_sender
+        .map(|s| video::spawn_rtcp_reader(s, None))
     {
         emit(TransportEvent::Error(format!("音频轨挂载失败: {}", e)));
         let _ = pc.close().await;
@@ -576,11 +606,11 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     // Add outbound H.264 video track second (m=video) with standard NACK/PLI RTCP feedback
-    let video_track = Arc::new(TrackLocalStaticSample::new(
+    let video_track = Arc::new(TrackLocalStaticRTP::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90000,
@@ -601,9 +631,12 @@ async fn run_session(
         "screen".to_owned(),
         "heydive".to_owned(),
     ));
-    if let Err(e) = pc
+    let video_control = Arc::new(VideoControl::default());
+    let video_sender = pc
         .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
-        .await
+        .await;
+    if let Err(e) = video_sender
+        .map(|s| video::spawn_rtcp_reader(s, Some(Arc::clone(&video_control))))
     {
         emit(TransportEvent::Error(format!("视频轨挂载失败: {}", e)));
         let _ = pc.close().await;
@@ -611,7 +644,7 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     // Start WASAPI audio pipeline (mic -> audio_track, remote Opus -> speaker)
@@ -644,7 +677,6 @@ async fn run_session(
     }));
 
     let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<AbortSignal>();
-    let ready_seen = Arc::new(AtomicBool::new(false));
     let dc_open_seen = Arc::new(AtomicBool::new(false));
 
     // Track ICE state changes
@@ -683,6 +715,7 @@ async fn run_session(
     // Track overall PeerConnection state changes
     let emit_pc = Arc::clone(&emit);
     let abort_pc = abort_tx.clone();
+    let video_on_pc = Arc::clone(&video_control);
     pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
         let label = match state {
             RTCPeerConnectionState::New => "new",
@@ -696,6 +729,7 @@ async fn run_session(
         emit_pc(TransportEvent::PeerStateChanged(label.to_string()));
         match state {
             RTCPeerConnectionState::Connected => {
+                video_on_pc.set_live();
                 let _ = abort_pc.send(AbortSignal::PcRecovered);
             }
             RTCPeerConnectionState::Disconnected => {
@@ -754,12 +788,13 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
 
     // Start DXGI Desktop Duplication + OpenH264 capture pipeline
-    let capture_pipeline = ScreenCapturePipeline::start(Arc::clone(&video_track));
+    let capture_pipeline =
+        ScreenCapturePipeline::start(Arc::clone(&video_track), Arc::clone(&video_control));
     let (cap_w, cap_h) = capture_pipeline.dimensions();
 
     let session_start = Arc::new(Mutex::new(Instant::now()));
@@ -800,12 +835,14 @@ async fn run_session(
         let start_ref = Arc::clone(&session_start);
         let audio_clear_ref = Arc::clone(&audio_pipeline);
         let ready_flag = Arc::clone(&ready_seen);
+        let video_on_ready = Arc::clone(&video_control);
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let emit_dc = Arc::clone(&emit_dc);
             let seen_ref = Arc::clone(&seen_ref);
             let start_ref = Arc::clone(&start_ref);
             let audio_clear_ref = Arc::clone(&audio_clear_ref);
             let ready_flag = Arc::clone(&ready_flag);
+            let video_on_ready = Arc::clone(&video_on_ready);
             Box::pin(async move {
                 let Ok(text) = std::str::from_utf8(&msg.data) else {
                     return;
@@ -817,6 +854,7 @@ async fn run_session(
                 match ev_type {
                     "session.created" => {
                         ready_flag.store(true, Ordering::Release);
+                        video_on_ready.request_keyframe();
                         emit_dc(TransportEvent::Ready);
                     }
                     "audio_clear" => {
@@ -880,7 +918,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
     let mut gather_complete = pc.gathering_complete_promise().await;
@@ -893,11 +931,11 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
     let _ = tokio::time::timeout(Duration::from_millis(2500), gather_complete.recv()).await;
 
-    if check_cancelled(&mut cmd_rx) {
+    if check_cancelled(cmd_rx) {
         capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
@@ -905,7 +943,7 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     let local_sdp = match pc.local_description().await {
@@ -919,7 +957,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
     logger::info("sdp.offer", &[("summary", &summarize_sdp(&local_sdp))]);
@@ -969,7 +1007,7 @@ async fn run_session(
     let mut last_err = String::from("所有信令线路均不可达");
 
     for cand in &sig_order {
-        if check_cancelled(&mut cmd_rx) {
+        if check_cancelled(cmd_rx) {
             capture_pipeline.stop_async().await;
             audio_pipeline.stop();
             let _ = pc.close().await;
@@ -977,7 +1015,7 @@ async fn run_session(
                 session_id: String::new(),
                 total_billed_sec: 0,
             });
-            return;
+            return SessionOutcome::Finished;
         }
 
         let primary_url = format!("{}/v1/skydive/sessions", cand);
@@ -1048,7 +1086,7 @@ async fn run_session(
                 }
 
                 let Ok(data) = serde_json::from_str::<Value>(&txt) else {
-                    if check_cancelled(&mut cmd_rx) && !hdr_sid.is_empty() {
+                    if check_cancelled(cmd_rx) && !hdr_sid.is_empty() {
                         let total =
                             send_hangup(&http, cand, &hdr_sid, &params.api_key, hinted_hb_sec).await;
                         capture_pipeline.stop_async().await;
@@ -1058,7 +1096,7 @@ async fn run_session(
                             session_id: hdr_sid,
                             total_billed_sec: total,
                         });
-                        return;
+                        return SessionOutcome::Finished;
                     }
                     last_err = "信令响应 JSON 解析失败".to_string();
                     break;
@@ -1119,10 +1157,10 @@ async fn run_session(
             session_id: String::new(),
             total_billed_sec: 0,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
-    if check_cancelled(&mut cmd_rx) {
+    if check_cancelled(cmd_rx) {
         capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
@@ -1133,7 +1171,7 @@ async fn run_session(
             session_id,
             total_billed_sec: settled,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     logger::info("sdp.answer", &[("summary", &summarize_sdp(&answer_sdp))]);
@@ -1156,11 +1194,11 @@ async fn run_session(
                 session_id,
                 total_billed_sec: settled,
             });
-            return;
+            return SessionOutcome::Finished;
         }
     };
 
-    if check_cancelled(&mut cmd_rx) {
+    if check_cancelled(cmd_rx) {
         capture_pipeline.stop_async().await;
         audio_pipeline.stop();
         let _ = pc.close().await;
@@ -1171,7 +1209,7 @@ async fn run_session(
             session_id,
             total_billed_sec: settled,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     if let Err(e) = pc.set_remote_description(answer).await {
@@ -1186,7 +1224,7 @@ async fn run_session(
             session_id,
             total_billed_sec: settled,
         });
-        return;
+        return SessionOutcome::Finished;
     }
 
     emit(TransportEvent::SessionCreated {
@@ -1205,7 +1243,12 @@ async fn run_session(
     let mut hb_interval =
         tokio::time::interval(Duration::from_millis(heartbeat_sec * 1000 + 250));
     hb_interval.tick().await; // consume immediate first tick
-    let ready_timeout = tokio::time::sleep(Duration::from_secs(25));
+    let ready_timeout = tokio::time::sleep(Duration::from_secs(if can_retry {
+        RETRY_READY_TIMEOUT_SECS
+    } else {
+        FINAL_READY_TIMEOUT_SECS
+    }));
+    let mut retry = false;
     tokio::pin!(ready_timeout);
 
     loop {
@@ -1277,6 +1320,7 @@ async fn run_session(
                 match sig {
                     AbortSignal::Immediate(reason) => {
                         logger::warn("session.transport_abort", &[("session_id", &session_id), ("reason", reason)]);
+                        retry = can_retry && !ready_seen.load(Ordering::Acquire);
                         break;
                     }
                     AbortSignal::IceDisconnected => {
@@ -1342,9 +1386,14 @@ async fn run_session(
                     &[
                         ("session_id", &session_id),
                         ("dc_open", if dc_open_seen.load(Ordering::Relaxed) { "true" } else { "false" }),
+                        ("attempt", &attempt.to_string()),
                     ],
                 );
-                emit(TransportEvent::Error("语音数据通道握手超时".to_string()));
+                if can_retry {
+                    retry = true;
+                } else {
+                    emit(TransportEvent::Error("语音数据通道握手超时".to_string()));
+                }
                 break;
             }
             _ = hb_interval.tick(), if !session_id.is_empty() => {
@@ -1447,6 +1496,12 @@ async fn run_session(
     }
 
     // Clean teardown + hangup billing settlement
+    if !ready_seen.load(Ordering::Acquire) {
+        log_ice_stats(&pc, &session_id).await;
+    }
+    if retry {
+        muted.store(true, Ordering::Release);
+    }
     capture_pipeline.stop_async().await;
     audio_pipeline.stop();
     let _ = dc.close().await;
@@ -1463,10 +1518,67 @@ async fn run_session(
         .await;
     }
 
+    if retry && !check_cancelled(cmd_rx) {
+        return SessionOutcome::RetryTransport;
+    }
+    muted.store(false, Ordering::Release);
+
     emit(TransportEvent::Disconnected {
         session_id,
         total_billed_sec,
     });
+    SessionOutcome::Finished
+}
+
+/// Forward events to the UI, holding back what only concerns an attempt that will be retried.
+fn gated_emitter(
+    emit: Arc<dyn Fn(TransportEvent) + Send + Sync>,
+    muted: Arc<AtomicBool>,
+    ready_seen: Arc<AtomicBool>,
+    can_retry: bool,
+) -> Arc<dyn Fn(TransportEvent) + Send + Sync> {
+    Arc::new(move |event| {
+        if muted.load(Ordering::Acquire) {
+            return;
+        }
+        let retrying = can_retry && !ready_seen.load(Ordering::Acquire);
+        if retrying && is_transport_failure(&event) {
+            return;
+        }
+        emit(event);
+    })
+}
+
+fn is_transport_failure(event: &TransportEvent) -> bool {
+    match event {
+        TransportEvent::IceStateChanged(state) | TransportEvent::PeerStateChanged(state) => {
+            matches!(state.as_str(), "failed" | "closed" | "disconnected")
+        }
+        _ => false,
+    }
+}
+
+/// Aggregate STUN counters tell apart "nothing went out", "nothing came back" and a local fault.
+async fn log_ice_stats(pc: &RTCPeerConnection, session_id: &str) {
+    let (mut pairs, mut sent, mut answered, mut inbound) = (0u64, 0u64, 0u64, 0u64);
+    for report in pc.get_stats().await.reports.values() {
+        if let StatsReportType::CandidatePair(pair) = report {
+            pairs += 1;
+            sent += pair.requests_sent;
+            answered += pair.responses_received;
+            inbound += u64::from(pair.packets_received);
+        }
+    }
+    logger::warn(
+        "session.ice_stats",
+        &[
+            ("session_id", session_id),
+            ("pairs", &pairs.to_string()),
+            ("requests_sent", &sent.to_string()),
+            ("responses_received", &answered.to_string()),
+            ("packets_received", &inbound.to_string()),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -1491,6 +1603,30 @@ mod tests {
         let parsed = parse_ice_servers(&populated);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].urls, vec!["turn:relay.example.com:3478"]);
+    }
+
+    #[test]
+    fn test_gated_emitter_hides_failures_of_a_retryable_attempt() {
+        let seen = Arc::new(Mutex::new(0usize));
+        let sink = Arc::clone(&seen);
+        let muted = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
+        let emit = gated_emitter(
+            Arc::new(move |_| *sink.lock().unwrap() += 1),
+            Arc::clone(&muted),
+            Arc::clone(&ready),
+            true,
+        );
+        emit(TransportEvent::IceStateChanged("failed".into()));
+        emit(TransportEvent::PeerStateChanged("closed".into()));
+        assert_eq!(*seen.lock().unwrap(), 0);
+        emit(TransportEvent::IceStateChanged("connected".into()));
+        ready.store(true, Ordering::Release);
+        emit(TransportEvent::IceStateChanged("failed".into()));
+        assert_eq!(*seen.lock().unwrap(), 2);
+        muted.store(true, Ordering::Release);
+        emit(TransportEvent::Ready);
+        assert_eq!(*seen.lock().unwrap(), 2);
     }
 
     #[test]

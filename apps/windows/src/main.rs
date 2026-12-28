@@ -8,6 +8,7 @@ pub mod input;
 pub mod logger;
 pub mod overlay;
 pub mod transport;
+pub mod video;
 
 use serde_json::json;
 use std::env;
