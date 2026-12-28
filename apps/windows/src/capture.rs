@@ -1,14 +1,14 @@
 use crate::logger;
+use crate::video::{PacedH264Sender, VideoControl};
 use bytes::Bytes;
-use openh264::encoder::{Encoder, EncoderConfig, SpsPpsStrategy};
+use openh264::encoder::{Encoder, EncoderConfig, FrameType, SpsPpsStrategy};
 use openh264::formats::YUVBuffer;
-use openh264::OpenH264API;
+use openh264::{OpenH264API, Timestamp};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use webrtc::media::Sample;
-use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 
 #[derive(Debug, Clone)]
 pub struct CaptureSpec {
@@ -16,6 +16,7 @@ pub struct CaptureSpec {
     pub target_fps: u32,
     pub idle_fps: u32,
     pub composite_cursor: bool,
+    pub bitrate_bps: u32,
 }
 
 impl Default for CaptureSpec {
@@ -25,6 +26,7 @@ impl Default for CaptureSpec {
             target_fps: 10,
             idle_fps: 3,
             composite_cursor: true,
+            bitrate_bps: 1_200_000,
         }
     }
 }
@@ -95,7 +97,7 @@ pub struct ScreenCapturePipeline {
 }
 
 impl ScreenCapturePipeline {
-    pub fn start(video_track: Arc<TrackLocalStaticSample>) -> Self {
+    pub fn start(video_track: Arc<TrackLocalStaticRTP>, control: Arc<VideoControl>) -> Self {
         let spec = CaptureSpec::default();
         let (phys_w, phys_h) = primary_display_resolution();
         let (target_w, target_h) =
@@ -109,6 +111,7 @@ impl ScreenCapturePipeline {
             .spawn(move || {
                 run_capture_loop(
                     video_track,
+                    control,
                     rt_handle,
                     stop_clone,
                     target_w,
@@ -290,8 +293,11 @@ impl DxgiDuplicator {
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            self.width = desc.Width;
-            self.height = desc.Height;
+            if desc.Width != self.width || desc.Height != self.height {
+                self.width = desc.Width;
+                self.height = desc.Height;
+                self.staging = None;
+            }
 
             if self.staging.is_none() {
                 let mut sdesc = desc;
@@ -305,6 +311,7 @@ impl DxgiDuplicator {
                 }
             }
 
+            let mut copied = false;
             if let Some(ref stg) = self.staging {
                 self.context.CopyResource(stg, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -324,11 +331,12 @@ impl DxgiDuplicator {
                         dst_row.copy_from_slice(src_row);
                     }
                     self.context.Unmap(stg, 0);
+                    copied = true;
                 }
             }
 
             let _ = self.duplication.ReleaseFrame();
-            Ok(true)
+            Ok(copied)
         }
     }
 }
@@ -392,7 +400,8 @@ fn capture_gdi_fallback(buf: &mut Vec<u8>) -> Option<(u32, u32)> {
 }
 
 fn run_capture_loop(
-    video_track: Arc<TrackLocalStaticSample>,
+    video_track: Arc<TrackLocalStaticRTP>,
+    control: Arc<VideoControl>,
     rt: tokio::runtime::Handle,
     stop: Arc<AtomicBool>,
     target_w: u32,
@@ -401,26 +410,42 @@ fn run_capture_loop(
 ) {
     let cfg = EncoderConfig::new()
         .max_frame_rate(spec.target_fps as f32)
-        .set_bitrate_bps(1_600_000)
+        .set_bitrate_bps(spec.bitrate_bps)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId);
     let Ok(mut encoder) = Encoder::with_api_config(OpenH264API::from_source(), cfg) else {
         logger::error("capture.openh264_init_failed", &[]);
         return;
     };
+    let mut sender = PacedH264Sender::new(video_track);
 
     #[cfg(windows)]
     let mut dxgi = DxgiDuplicator::new();
+    #[cfg(windows)]
+    let backend = if dxgi.is_some() { "dxgi" } else { "gdi" };
+    #[cfg(not(windows))]
+    let backend = "none";
+    logger::info("capture.backend", &[("name", backend)]);
 
     let mut bgra_buf: Vec<u8> = Vec::new();
     let mut yuv_buf: Vec<u8> = Vec::new();
     let active_interval = Duration::from_millis(1000 / spec.target_fps.max(1) as u64);
     let idle_interval = Duration::from_millis(1000 / spec.idle_fps.max(1) as u64);
-    let mut last_send = Instant::now() - active_interval;
+    let started = Instant::now();
+    let mut last_send = started.checked_sub(active_interval).unwrap_or(started);
+    let mut last_keyframe: Option<Instant> = None;
+    let mut last_report = started;
     let mut last_dims: (u32, u32) = (target_w, target_h);
-    let keyframe_interval = (spec.target_fps * 2).max(1) as u64;
-    let mut frame_index: u64 = 0;
+    let (mut frames, mut keyframes, mut bytes) = (0u64, 0u64, 0u64);
 
     while !stop.load(Ordering::Relaxed) {
+        // Nothing can be delivered before the transport is up; encoding then would only make
+        // the peer start mid-stream on frames it has no reference for.
+        if !control.is_live() {
+            thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+
+        #[allow(unused_mut)]
         let mut got_new_frame = false;
 
         #[cfg(windows)]
@@ -437,7 +462,10 @@ fn run_capture_loop(
                     }
                 }
             }
-            if !got_new_frame && bgra_buf.is_empty() {
+            // Without desktop duplication GDI is the only source, so it has to be polled for
+            // every frame; with it, GDI just provides the very first picture.
+            let poll_gdi = dxgi.is_none() && last_send.elapsed() >= active_interval;
+            if !got_new_frame && (poll_gdi || bgra_buf.is_empty()) {
                 if let Some(d) = capture_gdi_fallback(&mut bgra_buf) {
                     got_new_frame = true;
                     last_dims = d;
@@ -452,8 +480,8 @@ fn run_capture_loop(
             !bgra_buf.is_empty() && elapsed >= idle_interval
         };
 
-        if should_encode && !bgra_buf.is_empty() {
-            let (sw, sh) = last_dims;
+        let (sw, sh) = last_dims;
+        if should_encode && bgra_buf.len() == sw as usize * sh as usize * 4 {
             bgra_to_scaled_i420(
                 &bgra_buf,
                 sw as usize,
@@ -464,30 +492,43 @@ fn run_capture_loop(
                 &mut yuv_buf,
             );
             let yuv = YUVBuffer::from_vec(yuv_buf.clone(), target_w as usize, target_h as usize);
-            // Force a periodic IDR keyframe (~every 2s) so new receivers and packet loss recover promptly.
-            if frame_index == 0 || frame_index % keyframe_interval == 0 {
-                // SAFETY: `encoder` is uniquely owned on this capture thread and initialized successfully.
-                unsafe {
-                    let _ = encoder.raw_api().force_intra_frame(true);
-                }
+            if control.take_keyframe_due(last_keyframe.map(|at| at.elapsed())) {
+                encoder.force_intra_frame();
             }
-            if let Ok(bitstream) = encoder.encode(&yuv) {
+            // Rate control needs real timestamps.
+            let at = Timestamp::from_millis(started.elapsed().as_millis() as u64);
+            if let Ok(bitstream) = encoder.encode_at(&yuv, at) {
+                let is_keyframe = matches!(bitstream.frame_type(), FrameType::IDR);
                 let nal_bytes = bitstream.to_vec();
                 if !nal_bytes.is_empty() {
-                    let duration = elapsed.max(Duration::from_millis(33)).min(Duration::from_secs(1));
-                    let sample = Sample {
-                        data: Bytes::from(nal_bytes),
-                        duration,
-                        ..Default::default()
-                    };
-                    let track = Arc::clone(&video_track);
-                    let _ = rt.block_on(async move { track.write_sample(&sample).await });
+                    let since_previous = last_send.elapsed().min(Duration::from_secs(1));
                     last_send = Instant::now();
-                    frame_index = frame_index.wrapping_add(1);
+                    if is_keyframe {
+                        last_keyframe = Some(last_send);
+                        keyframes += 1;
+                    }
+                    frames += 1;
+                    bytes += nal_bytes.len() as u64;
+                    rt.block_on(sender.send(Bytes::from(nal_bytes), since_previous));
                 }
             }
         } else {
             thread::sleep(Duration::from_millis(15));
+        }
+
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            last_report = Instant::now();
+            let (pli, nack) = control.feedback_counts();
+            logger::info(
+                "video.stats",
+                &[
+                    ("frames", &frames.to_string()),
+                    ("keyframes", &keyframes.to_string()),
+                    ("bytes", &bytes.to_string()),
+                    ("pli", &pli.to_string()),
+                    ("nack", &nack.to_string()),
+                ],
+            );
         }
     }
 }
