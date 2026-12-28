@@ -3,9 +3,59 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.4.1";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
 pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceOption {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub desc: &'static str,
+}
+
+pub const CURATED_VOICES: &[VoiceOption] = &[
+    VoiceOption {
+        id: "marin",
+        name: "Marin",
+        desc: "明亮自然 · 官方默认",
+    },
+    VoiceOption {
+        id: "cove",
+        name: "Cove",
+        desc: "沉稳温和 · 适合长聊",
+    },
+    VoiceOption {
+        id: "shimmer",
+        name: "Shimmer",
+        desc: "清澈轻盈 · 响应灵动",
+    },
+    VoiceOption {
+        id: "ash",
+        name: "Ash",
+        desc: "低沉磁性 · 质感克制",
+    },
+    VoiceOption {
+        id: "coral",
+        name: "Coral",
+        desc: "活泼亲切 · 节奏轻快",
+    },
+    VoiceOption {
+        id: "sage",
+        name: "Sage",
+        desc: "理性平和 · 条理清晰",
+    },
+    VoiceOption {
+        id: "echo",
+        name: "Echo",
+        desc: "干练均衡 · 商务感强",
+    },
+    VoiceOption {
+        id: "alloy",
+        name: "Alloy",
+        desc: "中性经典 · 通用百搭",
+    },
+];
 
 pub const DOMESTIC_SIGNALING_POOL: &[&str] = &[
     "https://cn.heydive.work",
@@ -318,6 +368,23 @@ pub fn save_mode(mode: SessionMode) -> std::io::Result<()> {
     fs::create_dir_all(&dir)?;
     let mut cfg = load_disk_config();
     cfg.mode = mode;
+    let cfg_path = dir.join("config.json");
+    let json = serde_json::to_string_pretty(&cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    fs::write(cfg_path, json)
+}
+
+pub fn save_voice(voice: &str) -> std::io::Result<()> {
+    let norm = voice.trim().to_ascii_lowercase();
+    let valid = CURATED_VOICES
+        .iter()
+        .find(|v| v.id == norm)
+        .map(|v| v.id)
+        .unwrap_or("marin");
+    let dir = config_dir();
+    fs::create_dir_all(&dir)?;
+    let mut cfg = load_disk_config();
+    cfg.voice = valid.to_string();
     let cfg_path = dir.join("config.json");
     let json = serde_json::to_string_pretty(&cfg)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;

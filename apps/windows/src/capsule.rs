@@ -1,4 +1,5 @@
 use crate::config;
+use crate::dictation::{DictationController, DictationEvent};
 use crate::input::{self, WindowsInputEngine};
 use crate::logger;
 use crate::overlay::{OverlayColor, OverlayController, WDA_EXCLUDE_FROM_CAPTURE};
@@ -56,7 +57,7 @@ mod win32_capsule {
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS,
-        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_OEM_PERIOD,
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_OEM_PERIOD,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -66,7 +67,7 @@ mod win32_capsule {
         SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
         GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDOK, MB_ICONINFORMATION, MB_OKCANCEL,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
         MF_UNCHECKED, MSG, PBT_APMSUSPEND, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
@@ -77,7 +78,7 @@ mod win32_capsule {
         WS_VISIBLE,
     };
 
-    const PILL_W_DIP: f32 = 264.0;
+    const PILL_W_DIP: f32 = 302.0;
     const PILL_H_DIP: f32 = 44.0;
     const DRAWER_W_DIP: i32 = 296;
     const DRAWER_H_DIP: i32 = 38;
@@ -86,13 +87,17 @@ mod win32_capsule {
 
     const RENDER_TIMER_ID: usize = 10;
     const HOTKEY_EMERGENCY_ID: i32 = 1;
+    const HOTKEY_DICTATE_ID: i32 = 2;
+    const VK_D: u32 = 0x44;
     const WM_TRANSPORT_EVENT: u32 = 0x8000 + 30;
     const WM_COURTESY_TOAST: u32 = 0x8000 + 31;
     const WM_SAFETY_TOAST: u32 = 0x8000 + 32;
     const WM_REMOTE_HANGUP: u32 = 0x8000 + 33;
+    const WM_DICTATION_EVENT: u32 = 0x8000 + 34;
 
     const MENU_MODE_SCREEN: usize = 1009;
     const MENU_MODE_VOICE: usize = 1010;
+    const MENU_TOGGLE_DICTATE: usize = 1011;
     const MENU_ALLOW_INPUT: usize = 1001;
     const MENU_GUARD_HIGH_RISK: usize = 1002;
     const MENU_CLEAR_CANVAS: usize = 1003;
@@ -101,6 +106,7 @@ mod win32_capsule {
     const MENU_STOP_SESSION: usize = 1006;
     const MENU_QUIT: usize = 1007;
     const MENU_ABOUT: usize = 1008;
+    const MENU_VOICE_BASE: usize = 1100;
 
     const CTRL_PROMPT_EDIT: isize = 2001;
     const CTRL_KEY_EDIT: isize = 2002;
@@ -110,6 +116,7 @@ mod win32_capsule {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum HitZone {
         Drag,
+        Dictate,
         Mic,
         Text,
         Menu,
@@ -146,11 +153,16 @@ mod win32_capsule {
         // Session & UI state
         session: Option<RealtimeSessionHandle>,
         pending_events: Arc<Mutex<Vec<TransportEvent>>>,
+        dictation: DictationController,
+        pending_dictation_events: Arc<Mutex<Vec<DictationEvent>>>,
+        dictation_start: Option<Instant>,
+        dictation_finishing: bool,
         is_connected: bool,
         is_connecting: bool,
         connecting_label: String,
         mic_muted: Arc<AtomicBool>,
         session_mode: config::SessionMode,
+        voice: String,
         allow_input: bool,
         guard_high_risk: bool,
         active_session_id: String,
@@ -173,16 +185,19 @@ mod win32_capsule {
     impl CapsuleState {
         fn hit_test_dip(&self, x_dip: f32, y_dip: f32) -> HitZone {
             if (7.0..=37.0).contains(&y_dip) {
-                if (98.0..=128.0).contains(&x_dip) {
+                if (104.0..=134.0).contains(&x_dip) {
+                    return HitZone::Dictate;
+                }
+                if (138.0..=168.0).contains(&x_dip) {
                     return HitZone::Mic;
                 }
-                if (132.0..=162.0).contains(&x_dip) {
+                if (172.0..=202.0).contains(&x_dip) {
                     return HitZone::Text;
                 }
-                if (166.0..=196.0).contains(&x_dip) {
+                if (206.0..=236.0).contains(&x_dip) {
                     return HitZone::Menu;
                 }
-                if (202.0..=256.0).contains(&x_dip) {
+                if (240.0..=294.0).contains(&x_dip) {
                     return HitZone::Call;
                 }
             }
@@ -208,7 +223,16 @@ mod win32_capsule {
                 }
             }
 
-            if self.is_connected {
+            if self.dictation.is_recording() {
+                let elapsed = self
+                    .dictation_start
+                    .map(|s| s.elapsed().as_secs())
+                    .unwrap_or(0);
+                let label = format!("听写 {:02}:{:02}", elapsed / 60, elapsed % 60);
+                (label, OverlayColor::rgba(0.98, 0.36, 0.30, 1.0), true)
+            } else if self.dictation_finishing {
+                ("识别中…".to_string(), OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), true)
+            } else if self.is_connected {
                 let elapsed = self
                     .session_start
                     .map(|s| s.elapsed().as_secs())
@@ -367,7 +391,7 @@ mod win32_capsule {
                         let rect = D2D_RECT_F {
                             left: 28.0 * s,
                             top: 4.0 * s,
-                            right: 95.0 * s,
+                            right: 100.0 * s,
                             bottom: 40.0 * s,
                         };
                         self.d2d_rt.DrawText(
@@ -380,7 +404,40 @@ mod win32_capsule {
                         );
                     }
 
-                    // 4. Mic circle button (x=98..128, y=7..37)
+                    // 4. Global Voice Dictation button (x=104..134, y=7..37, hotkey Alt+D)
+                    let dictating = self.dictation.is_recording();
+                    let dictate_bg = if dictating {
+                        D2D1_COLOR_F {
+                            r: 0.98,
+                            g: 0.34,
+                            b: 0.28,
+                            a: if self.hover_zone == HitZone::Dictate { 0.96 } else { 0.84 },
+                        }
+                    } else if self.dictation_finishing {
+                        D2D1_COLOR_F {
+                            r: 0.98,
+                            g: 0.70,
+                            b: 0.20,
+                            a: 0.35,
+                        }
+                    } else {
+                        D2D1_COLOR_F {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: if self.hover_zone == HitZone::Dictate { 0.24 } else { 0.13 },
+                        }
+                    };
+                    self.draw_circle_btn(119.0 * s, 22.0 * s, 15.0 * s, dictate_bg);
+                    self.draw_dictate_icon(
+                        119.0 * s,
+                        22.0 * s,
+                        s,
+                        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 },
+                        dictating,
+                    );
+
+                    // 5. Mic mute circle button (x=138..168, y=7..37)
                     let mic_bg = if muted {
                         D2D1_COLOR_F {
                             r: 0.96,
@@ -396,15 +453,15 @@ mod win32_capsule {
                             a: if self.hover_zone == HitZone::Mic { 0.22 } else { 0.11 },
                         }
                     };
-                    self.draw_circle_btn(113.0 * s, 22.0 * s, 15.0 * s, mic_bg);
+                    self.draw_circle_btn(153.0 * s, 22.0 * s, 15.0 * s, mic_bg);
                     let mic_fg = if muted {
                         D2D1_COLOR_F { r: 1.0, g: 0.46, b: 0.44, a: 1.0 }
                     } else {
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }
                     };
-                    self.draw_mic_icon(113.0 * s, 22.0 * s, s, mic_fg, muted);
+                    self.draw_mic_icon(153.0 * s, 22.0 * s, s, mic_fg, muted);
 
-                    // 5. Text prompt drawer button (x=132..162, y=7..37)
+                    // 6. Text prompt drawer button (x=172..202, y=7..37)
                     let txt_btn_alpha = if self.drawer_visible {
                         0.28
                     } else if self.hover_zone == HitZone::Text {
@@ -413,34 +470,34 @@ mod win32_capsule {
                         0.11
                     };
                     self.draw_circle_btn(
-                        147.0 * s,
+                        187.0 * s,
                         22.0 * s,
                         15.0 * s,
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: txt_btn_alpha },
                     );
                     self.draw_chat_icon(
-                        147.0 * s,
+                        187.0 * s,
                         22.0 * s,
                         s,
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 },
                     );
 
-                    // 6. Overflow menu button `⋯` (x=166..196, y=7..37)
+                    // 7. Overflow menu button `⋯` (x=206..236, y=7..37)
                     let menu_alpha = if self.hover_zone == HitZone::Menu { 0.22 } else { 0.11 };
                     self.draw_circle_btn(
-                        181.0 * s,
+                        221.0 * s,
                         22.0 * s,
                         15.0 * s,
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: menu_alpha },
                     );
                     self.draw_ellipsis_icon(
-                        181.0 * s,
+                        221.0 * s,
                         22.0 * s,
                         s,
                         D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 },
                     );
 
-                    // 7. Primary Call / Hangup pill button (x=202..256, y=7..37)
+                    // 8. Primary Call / Hangup pill button (x=240..294, y=7..37)
                     let call_bg = if active {
                         D2D1_COLOR_F {
                             r: 0.94,
@@ -458,9 +515,9 @@ mod win32_capsule {
                     };
                     let call_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: 202.0 * s,
+                            left: 240.0 * s,
                             top: 7.0 * s,
-                            right: 256.0 * s,
+                            right: 294.0 * s,
                             bottom: 37.0 * s,
                         },
                         radiusX: 15.0 * s,
@@ -470,9 +527,9 @@ mod win32_capsule {
                         self.d2d_rt.FillRoundedRectangle(&call_rr, &cb);
                     }
                     if active {
-                        self.draw_hangup_icon(229.0 * s, 22.0 * s, s);
+                        self.draw_hangup_icon(267.0 * s, 22.0 * s, s);
                     } else {
-                        self.draw_waveform_icon(229.0 * s, 22.0 * s, s);
+                        self.draw_waveform_icon(267.0 * s, 22.0 * s, s);
                     }
 
                     let _ = self.d2d_rt.EndDraw(None, None);
@@ -516,6 +573,62 @@ mod win32_capsule {
                         radiusY: r,
                     },
                     &b,
+                );
+            }
+        }
+
+        unsafe fn draw_dictate_icon(
+            &self,
+            cx: f32,
+            cy: f32,
+            s: f32,
+            color: D2D1_COLOR_F,
+            recording: bool,
+        ) {
+            let Ok(b) = self.d2d_rt.CreateSolidColorBrush(&color, None) else { return };
+            if recording {
+                // Rounded stop square when dictation is active
+                let sq = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.4 * s,
+                        top: cy - 4.4 * s,
+                        right: cx + 4.4 * s,
+                        bottom: cy + 4.4 * s,
+                    },
+                    radiusX: 1.8 * s,
+                    radiusY: 1.8 * s,
+                };
+                self.d2d_rt.FillRoundedRectangle(&sq, &b);
+            } else {
+                // 3-bar dictation voice wave + underline cursor
+                let bars: [(f32, f32); 3] = [(-4.2, 2.8), (0.0, 5.4), (4.2, 3.2)];
+                for (dx, half_h) in bars {
+                    self.d2d_rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: cx + dx * s,
+                            y: cy - 1.2 * s - half_h * s,
+                        },
+                        D2D_POINT_2F {
+                            x: cx + dx * s,
+                            y: cy - 1.2 * s + half_h * s,
+                        },
+                        &b,
+                        1.8 * s,
+                        &self.round_stroke,
+                    );
+                }
+                self.d2d_rt.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - 5.2 * s,
+                        y: cy + 6.0 * s,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 5.2 * s,
+                        y: cy + 6.0 * s,
+                    },
+                    &b,
+                    1.4 * s,
+                    &self.round_stroke,
                 );
             }
         }
@@ -683,6 +796,111 @@ mod win32_capsule {
             );
         }
 
+        fn toggle_dictation(&mut self) {
+            if self.dictation.is_recording() {
+                let api_key = config::load_api_key();
+                let cfg = config::load_config();
+                let fallbacks = config::fallback_endpoints(&cfg.endpoint);
+                let cb = self.make_dictation_callback();
+                self.dictation_start = None;
+                self.dictation_finishing = true;
+                self.dictation.stop(self.rt.handle(), fallbacks, api_key, cb);
+                self.render();
+                return;
+            }
+
+            if self.is_connected || self.is_connecting {
+                self.show_toast("请先挂断通话", OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), 1800);
+                return;
+            }
+
+            let api_key = config::load_api_key();
+            if api_key.is_empty() {
+                self.show_key_card(false);
+                return;
+            }
+
+            let cfg = config::load_config();
+            let fallbacks = config::fallback_endpoints(&cfg.endpoint);
+            let cb = self.make_dictation_callback();
+            match self.dictation.start(self.rt.handle().clone(), fallbacks, api_key, cb) {
+                Ok(()) => {
+                    self.dictation_start = Some(Instant::now());
+                    self.dictation_finishing = false;
+                    self.toast_until = None;
+                    self.render();
+                }
+                Err(e) => {
+                    logger::warn("dictation.start_failed", &[("error", &e)]);
+                    self.show_toast("无法录音", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 1800);
+                }
+            }
+        }
+
+        fn make_dictation_callback(&self) -> Arc<dyn Fn(DictationEvent) + Send + Sync> {
+            let queue = Arc::clone(&self.pending_dictation_events);
+            let hwnd_val = self.hwnd.0 as isize;
+            Arc::new(move |ev| {
+                if let Ok(mut q) = queue.lock() {
+                    q.push(ev);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_val as *mut _),
+                        WM_DICTATION_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            })
+        }
+
+        fn drain_dictation_events(&mut self) {
+            let events: Vec<DictationEvent> = {
+                let Ok(mut q) = self.pending_dictation_events.lock() else { return };
+                std::mem::take(&mut *q)
+            };
+            for ev in events {
+                match ev {
+                    DictationEvent::Started => {
+                        self.render();
+                    }
+                    DictationEvent::ChunkCommitted { chars: _ } => {
+                        if !self.dictation.is_recording() {
+                            self.show_toast(
+                                "已上屏",
+                                OverlayColor::rgba(0.20, 0.88, 0.54, 1.0),
+                                1200,
+                            );
+                        }
+                    }
+                    DictationEvent::WindowChangedSkipped => {
+                        self.show_toast(
+                            "已切窗·跳过",
+                            OverlayColor::rgba(0.98, 0.72, 0.22, 1.0),
+                            2200,
+                        );
+                    }
+                    DictationEvent::Error(msg) => {
+                        let short = if msg.contains("401") {
+                            "密钥无效"
+                        } else if msg.contains("402") {
+                            "余额不足"
+                        } else if msg.contains("403") {
+                            "无权访问"
+                        } else {
+                            "识别异常"
+                        };
+                        self.show_toast(short, OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2000);
+                    }
+                    DictationEvent::Finished => {
+                        self.dictation_finishing = false;
+                        self.render();
+                    }
+                }
+            }
+        }
+
         fn toggle_mic_mute(&mut self) {
             let new_val = !self.mic_muted.load(Ordering::Relaxed);
             self.mic_muted.store(new_val, Ordering::Relaxed);
@@ -749,7 +967,16 @@ mod win32_capsule {
                 return;
             }
             if let Some(ref sess) = self.session {
-                if self.is_connected {
+                if self.dictation.is_recording() {
+                let elapsed = self
+                    .dictation_start
+                    .map(|s| s.elapsed().as_secs())
+                    .unwrap_or(0);
+                let label = format!("听写 {:02}:{:02}", elapsed / 60, elapsed % 60);
+                (label, OverlayColor::rgba(0.98, 0.36, 0.30, 1.0), true)
+            } else if self.dictation_finishing {
+                ("识别中…".to_string(), OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), true)
+            } else if self.is_connected {
                     logger::info("input.text_sent", &[("chars", &trimmed.chars().count().to_string())]);
                     sess.send_text(trimmed);
                     return;
@@ -807,6 +1034,22 @@ mod win32_capsule {
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING
+                        | if self.dictation.is_recording() {
+                            MF_CHECKED
+                        } else {
+                            MF_UNCHECKED
+                        },
+                    MENU_TOGGLE_DICTATE,
+                    if self.dictation.is_recording() {
+                        w!("停止全局语音输入 (Alt+D)")
+                    } else {
+                        w!("全局语音输入 (Alt+D)")
+                    },
+                );
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING
                         | if self.session_mode == config::SessionMode::Screen {
                             MF_CHECKED
                         } else {
@@ -826,6 +1069,29 @@ mod win32_capsule {
                     MENU_MODE_VOICE,
                     w!("模式：纯语音对话（免录屏）"),
                 );
+                if let Ok(voice_menu) = CreatePopupMenu() {
+                    for (idx, v) in config::CURATED_VOICES.iter().enumerate() {
+                        let label = to_wide(&format!("{} — {}", v.name, v.desc));
+                        let flag = MF_STRING
+                            | if self.voice.eq_ignore_ascii_case(v.id) {
+                                MF_CHECKED
+                            } else {
+                                MF_UNCHECKED
+                            };
+                        let _ = AppendMenuW(
+                            voice_menu,
+                            flag,
+                            MENU_VOICE_BASE + idx,
+                            PCWSTR(label.as_ptr()),
+                        );
+                    }
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        voice_menu.0 as usize,
+                        w!("音色选择"),
+                    );
+                }
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(
                     menu,
@@ -869,8 +1135,26 @@ mod win32_capsule {
                 );
                 let _ = DestroyMenu(menu);
 
-                match cmd.0 as usize {
-                    MENU_MODE_SCREEN | MENU_MODE_VOICE => {
+                let cmd_id = cmd.0 as usize;
+                if cmd_id >= MENU_VOICE_BASE
+                    && cmd_id < MENU_VOICE_BASE + config::CURATED_VOICES.len()
+                {
+                    let opt = &config::CURATED_VOICES[cmd_id - MENU_VOICE_BASE];
+                    self.voice = opt.id.to_string();
+                    let _ = config::save_voice(opt.id);
+                    logger::info("config.voice_changed", &[("voice", opt.id)]);
+                    let msg = if self.is_connected || self.is_connecting {
+                        format!("音色 {}·下轮生效", opt.name)
+                    } else {
+                        format!("音色：{}", opt.name)
+                    };
+                    self.show_toast(&msg, OverlayColor::rgba(0.25, 0.76, 0.98, 1.0), 1600);
+                } else {
+                    match cmd_id {
+                        MENU_TOGGLE_DICTATE => {
+                            self.toggle_dictation();
+                        }
+                        MENU_MODE_SCREEN | MENU_MODE_VOICE => {
                         let next_mode = if cmd.0 as usize == MENU_MODE_VOICE {
                             config::SessionMode::Voice
                         } else {
@@ -937,11 +1221,12 @@ mod win32_capsule {
                                 .spawn();
                         }
                     }
-                    MENU_QUIT => {
-                        self.stop_and_wait_for_hangup("quit");
-                        PostQuitMessage(0);
+                        MENU_QUIT => {
+                            self.stop_and_wait_for_hangup("quit");
+                            PostQuitMessage(0);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -961,6 +1246,11 @@ mod win32_capsule {
         fn start_live_session(&mut self) {
             if self.is_connected || self.is_connecting {
                 return;
+            }
+            if self.dictation.is_recording() || self.dictation_finishing {
+                self.dictation.cancel();
+                self.dictation_start = None;
+                self.dictation_finishing = false;
             }
             let api_key = config::load_api_key();
             if api_key.is_empty() {
@@ -1006,13 +1296,18 @@ mod win32_capsule {
                 mic_muted: Arc::clone(&self.mic_muted),
                 effort: "low".to_string(),
                 mode: self.session_mode,
-                voice: cfg.voice,
+                voice: self.voice.clone(),
             };
             let handle = transport::start_session(self.rt.handle(), params, cb);
             self.session = Some(handle);
         }
 
         fn emergency_stop(&mut self, reason: &str) {
+            if self.dictation.is_recording() || self.dictation_finishing {
+                self.dictation.cancel();
+                self.dictation_start = None;
+                self.dictation_finishing = false;
+            }
             let elapsed = self
                 .session_start
                 .map(|s| s.elapsed().as_secs())
@@ -1040,6 +1335,11 @@ mod win32_capsule {
         }
 
         fn stop_and_wait_for_hangup(&mut self, reason: &str) {
+            if self.dictation.is_recording() || self.dictation_finishing {
+                self.dictation.cancel();
+                self.dictation_start = None;
+                self.dictation_finishing = false;
+            }
             let elapsed = self
                 .session_start
                 .map(|s| s.elapsed().as_secs())
@@ -1533,6 +1833,7 @@ mod win32_capsule {
                 }),
             );
 
+            let initial_cfg = config::load_config();
             let state = Box::new(CapsuleState {
                 rt,
                 overlay,
@@ -1559,11 +1860,16 @@ mod win32_capsule {
                 text_fmt,
                 session: None,
                 pending_events: Arc::new(Mutex::new(Vec::new())),
+                dictation: DictationController::new(),
+                pending_dictation_events: Arc::new(Mutex::new(Vec::new())),
+                dictation_start: None,
+                dictation_finishing: false,
                 is_connected: false,
                 is_connecting: false,
                 connecting_label: String::new(),
                 mic_muted: Arc::new(AtomicBool::new(false)),
-                session_mode: config::load_config().mode,
+                session_mode: initial_cfg.mode,
+                voice: initial_cfg.voice,
                 allow_input: true,
                 guard_high_risk: true,
                 active_session_id: String::new(),
@@ -1586,12 +1892,18 @@ mod win32_capsule {
             SetWindowLongPtrW(drawer_hwnd, GWLP_USERDATA, state_ptr as isize);
             SetWindowLongPtrW(keycard_hwnd, GWLP_USERDATA, state_ptr as isize);
 
-            // Register global Ctrl+Shift+. emergency hotkey & Raw Input courtesy listener
+            // Register global Ctrl+Shift+. emergency hotkey, Alt+D dictation hotkey & Raw Input courtesy listener
             let _ = RegisterHotKey(
                 hwnd,
                 HOTKEY_EMERGENCY_ID,
                 HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0),
                 VK_OEM_PERIOD.0 as u32,
+            );
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_DICTATE_ID,
+                HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0),
+                VK_D,
             );
             let _ = input::register_raw_input_courtesy(hwnd);
 
@@ -1638,6 +1950,7 @@ mod win32_capsule {
             }
 
             let _ = UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_ID);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_DICTATE_ID);
             let _ = DestroyWindow(drawer_hwnd);
             let _ = DestroyWindow(keycard_hwnd);
             Ok(())
@@ -1858,6 +2171,10 @@ mod win32_capsule {
                     st.drain_transport_events();
                     return LRESULT(0);
                 }
+                WM_DICTATION_EVENT => {
+                    st.drain_dictation_events();
+                    return LRESULT(0);
+                }
                 WM_COURTESY_TOAST => {
                     let should_toast = st
                         .last_courtesy_toast_at
@@ -1895,6 +2212,8 @@ mod win32_capsule {
                     if wparam.0 as i32 == HOTKEY_EMERGENCY_ID {
                         st.emergency_stop("hotkey_ctrl_shift_period");
                         st.show_toast("已紧急停止", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 1500);
+                    } else if wparam.0 as i32 == HOTKEY_DICTATE_ID {
+                        st.toggle_dictation();
                     }
                     return LRESULT(0);
                 }
@@ -1965,6 +2284,7 @@ mod win32_capsule {
                     let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                     let zone = st.hit_test_dip(lx / st.dpi_scale, ly / st.dpi_scale);
                     match zone {
+                        HitZone::Dictate => st.toggle_dictation(),
                         HitZone::Mic => st.toggle_mic_mute(),
                         HitZone::Text => st.toggle_prompt_drawer(),
                         HitZone::Menu => st.show_overflow_menu(),

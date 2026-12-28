@@ -190,6 +190,8 @@ public final class VoiceDictationRecorder {
                 var req = URLRequest(url: url, timeoutInterval: 20)
                 req.httpMethod = "POST"
                 req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                req.setValue("1", forHTTPHeaderField: "X-HeyDive-Dictation")
+                req.setValue("HeyDive/\(HeyDiveConfigStore.version) (macOS)", forHTTPHeaderField: "User-Agent")
                 req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
                 req.httpBody = body
 

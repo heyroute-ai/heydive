@@ -4,6 +4,7 @@ pub mod audio;
 pub mod capsule;
 pub mod capture;
 pub mod config;
+pub mod dictation;
 pub mod input;
 pub mod logger;
 pub mod overlay;
@@ -65,6 +66,9 @@ fn main() {
                 "arch": env::consts::ARCH,
                 "version": config::VERSION,
                 "provider": cfg.provider,
+                "mode": cfg.mode,
+                "voice": cfg.voice,
+                "dictation_hotkey": "Alt+D",
                 "endpoint": cfg.endpoint,
                 "fallback_endpoints": config::fallback_endpoints(&cfg.endpoint),
                 "signaling_url": format!("{}/v1/skydive/sessions", cfg.endpoint),
