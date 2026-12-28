@@ -9,6 +9,7 @@ import HeyDiveMediaTransport
 import HeyDiveOverlayKit
 import QuartzCore
 import ScreenCaptureKit
+import SwiftUI
 
 public final class FloatingGlassPanel: NSPanel {
     public var allowKeyFocus = false
@@ -16,76 +17,60 @@ public final class FloatingGlassPanel: NSPanel {
     public override var canBecomeMain: Bool { false }
 }
 
-private final class FirstClickButton: NSButton {
+private final class DraggableIslandHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-private final class CircleIconButton: NSButton {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    var bgAlpha: CGFloat = 0.11 { didSet { updateStyle() } }
-    var bgTint: NSColor = .white { didSet { updateStyle() } }
-    var iconTint: NSColor = .white { didSet { contentTintColor = iconTint } }
-
-    init(frame: NSRect, symbol: String, tooltip: String, target: AnyObject?, action: Selector?) {
-        super.init(frame: frame)
-        isBordered = false
-        title = ""
-        toolTip = tooltip
-        self.target = target
-        self.action = action
-        imagePosition = .imageOnly
-        wantsLayer = true
-        layer?.cornerRadius = frame.height / 2
-        setSymbol(symbol)
-        updateStyle()
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func setSymbol(_ name: String, pointSize: CGFloat = 13, weight: NSFont.Weight = .semibold) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-        image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
-        contentTintColor = iconTint
-    }
-
-    private func updateStyle() {
-        layer?.backgroundColor = bgTint.withAlphaComponent(bgAlpha).cgColor
-    }
 }
 
 public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private var overlayPanel: ClickThroughOverlayPanel!
     private var capsulePanel: FloatingGlassPanel!
+    private var islandHostingView: DraggableIslandHostingView<DynamicIslandView>!
+    private let islandVM = HeyDiveIslandViewModel()
     private var promptDrawerPanel: FloatingGlassPanel!
+    private var captionStripPanel: LiveCaptionStripPanel!
+    private var globalHotKey = GlobalHotKeyMonitor()
+    private var dragMonitor: Any?
+    private var outsideClickMonitor: Any?
     private var wizardWindow: OnboardingWizardWindow!
 
     private let inputEngine = MacInputEngine()
     private let capturer = NativeScreenCapturer()
+    private let dictationRecorder = VoiceDictationRecorder()
+    private let transcriptCommitter = OrderedTranscriptCommitter()
     private var transport: RealtimeWebRTCBridge!
-
-    private var statusDotView: NSView!
-    private var statusLabel: NSTextField!
-    private var micBtn: CircleIconButton!
-    private var textBtn: CircleIconButton!
-    private var menuBtn: CircleIconButton!
-    private var callBtn: NSButton!
     private var promptField: NSTextField!
+    private var dictationKeyDownAt: TimeInterval = 0
+    private var dictationTimer: Timer?
+    private var dictationStartUptime: TimeInterval?
+    private var dictationOriginBundleId: String?
+    private var dictationSessionGen: UInt64 = 0
+    private var dictationHadProgressiveChunks = false
+
+    private var pillCenterX: CGFloat = 0
+    private var pillTopY: CGFloat = 0
+    private var isProgrammaticStageResize = false
+    private var stageCollapseWorkItem: DispatchWorkItem?
+    private var dragDownScreenPoint: NSPoint?
+    private var dragDownEvent: NSEvent?
+    private var isDraggingPanel = false
 
     private var sessionTimer: Timer?
     private var sessionStartUptime: TimeInterval?
     private var readyWatchdogItem: DispatchWorkItem?
     private var iceDisconnectGraceItem: DispatchWorkItem?
     private var terminateTimeoutItem: DispatchWorkItem?
+    private var toastClearWorkItem: DispatchWorkItem?
     private var signalSources: [DispatchSourceSignal] = []
     private var sleepObserver: NSObjectProtocol?
-    private var toastUntilUptime: TimeInterval = 0
     private var toastGeneration: UInt64 = 0
 
     private var isConnected = false
     private var isConnecting = false
     private var currentMode: HeyDiveSessionMode = HeyDiveConfigStore.loadMode()
+    private var selectedVoice: String = HeyDiveConfigStore.loadVoice()
+    private var previewingVoice: String?
+    private var captionsEnabled: Bool = HeyDiveConfigStore.loadCaptionsEnabled()
+    private var globalHotkeyEnabled: Bool = HeyDiveConfigStore.loadGlobalHotkeyEnabled()
     private var readySeen = false
     private var pendingTerminate = false
     private var terminateReplied = false
@@ -97,6 +82,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private var activeSessionId = ""
     private var lastTotalBilledSec = 0
     private var lastEscTime: TimeInterval = 0
+
+    private let topStagePad: CGFloat = 10
 
     public override init() {
         super.init()
@@ -120,7 +107,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 HeyDiveLogger.error("capture.stopped_with_error", fields: ["error": err.localizedDescription])
                 if self.isConnected || self.isConnecting {
                     self.emergencyStop(reason: "screen_capture_stopped")
-                    self.showTemporaryStatus("录屏中断", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.6)
+                    self.showTemporaryStatus("录屏中断", duration: 2.4)
                 }
             }
         }
@@ -128,13 +115,13 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         inputEngine.startCourtesyMonitor()
         inputEngine.onCourtesyYield = { [weak self] _ in
             DispatchQueue.main.async {
-                self?.showTemporaryStatus("礼让中", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 1.4)
+                self?.showTemporaryStatus("礼让中", duration: 1.4)
             }
         }
         inputEngine.onSafetyBlocked = { [weak self] appName in
             HeyDiveLogger.warn("safety.blocked_target", fields: ["app": appName])
             DispatchQueue.main.async {
-                self?.showTemporaryStatus("安全拦截", dotColor: NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.35, alpha: 1), duration: 2.0)
+                self?.showTemporaryStatus("安全拦截", duration: 1.8)
             }
         }
 
@@ -142,10 +129,24 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         transport.onEvent = { [weak self] ev in
             self?.handleTransportEvent(ev)
         }
+        dictationRecorder.onAudioLevel = { [weak self] lvl in
+            guard let self = self, self.islandVM.isDictating else { return }
+            self.islandVM.audioLevel = Double(lvl)
+        }
+        dictationRecorder.onProgressiveChunkReady = { [weak self] wavData, dur in
+            guard let self = self, self.islandVM.isDictating else { return }
+            self.dictationHadProgressiveChunks = true
+            self.submitDictationChunk(
+                generation: self.dictationSessionGen,
+                wavData: wavData,
+                durationSec: dur,
+                isFinalChunk: false
+            )
+        }
 
         wizardWindow = OnboardingWizardWindow()
         wizardWindow.anchorFrameProvider = { [weak self] in
-            self?.capsulePanel?.frame
+            self?.currentVisibleIslandFrame()
         }
         wizardWindow.isScreenCaptureVerified = { [weak self] in
             self?.screenCaptureVerified ?? false
@@ -155,10 +156,25 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 self?.startLiveSession()
             }
         }
+        wizardWindow.onSwitchToVoiceMode = { [weak self] in
+            self?.switchSessionMode(.voice)
+        }
+        wizardWindow.onSkipAccessibility = { [weak self] in
+            guard let self = self else { return }
+            self.allowInputControl = false
+            self.islandVM.allowInputControl = false
+        }
+        if HeyDivePermissionManager.didUserSkipAccessibility() && !HeyDivePermissionManager.hasAccessibilityPermission() {
+            allowInputControl = false
+        }
 
-        setupMinimalFloatingPill(screen: screen)
+        configureIslandViewModel()
+        setupUnifiedDynamicIsland(screen: screen)
         setupPromptDrawer(screen: screen)
+        captionStripPanel = LiveCaptionStripPanel()
         setupEmergencyKillSwitches()
+        setupGlobalHotkey()
+        setupDragAndClickMonitors()
         setupLifecycleObservers()
 
         HeyDiveLogger.info("app.launch", fields: [
@@ -176,38 +192,68 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
         let forceWizard = CommandLine.arguments.contains("--request-permissions")
             || CommandLine.arguments.contains("--onboarding")
-        if forceWizard || HeyDivePermissionManager.needsPermissionGuide(screenVerified: screenCaptureVerified) {
+        let needsGuide = currentMode != .screen
+            ? HeyDiveConfigStore.loadAPIKey().isEmpty
+            : HeyDivePermissionManager.needsPermissionGuide(screenVerified: screenCaptureVerified)
+        if forceWizard || needsGuide {
             wizardWindow.present(connectAfterFinish: CommandLine.arguments.contains("--autoconnect"))
         } else if CommandLine.arguments.contains("--autoconnect") {
             scheduleAutoConnect(retriesRemaining: 12)
         }
-    }
-
-    private func showCanvasReadyPreview(screen: NSScreen) {
-        let midX = screen.frame.midX
-        let cyan = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 0.95)
-        overlayPanel.canvas.upsertCard(
-            point: CGPoint(x: midX - 160, y: screen.visibleFrame.maxY - 120),
-            text: "HeyDive 透明穿透画板已就绪",
-            color: cyan,
-            fontSize: 14,
-            append: false
-        )
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-            guard let self = self, self.overlayPanel.canvas.penStrokes.isEmpty else { return }
-            self.overlayPanel.canvas.clearAll()
+        scheduleVoicePrewarm(delay: 0.45)
+        if currentMode == .voice && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
     }
 
-    private func scheduleAutoConnect(retriesRemaining: Int) {
-        guard !isConnected && !isConnecting else { return }
-        if transport.isEngineReady {
-            onToggleConnect()
-        } else if retriesRemaining > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.scheduleAutoConnect(retriesRemaining: retriesRemaining - 1)
-            }
+    private func configureIslandViewModel() {
+        syncViewModelFromState()
+        islandVM.onToggleExpand = { [weak self] in self?.toggleExpandedPanel() }
+        islandVM.onSelectMode = { [weak self] mode in self?.switchSessionMode(mode) }
+        islandVM.onPrimaryAction = { [weak self] in self?.handlePrimaryIdleAction() }
+        islandVM.onToggleVisionLens = { [weak self] in self?.onToggleVisionLens() }
+        islandVM.onToggleDictation = { [weak self] in self?.toggleVoiceDictation() }
+        islandVM.onCancelDictation = { [weak self] in self?.cancelVoiceDictation() }
+        islandVM.onCopyLastDictation = { [weak self] in self?.copyLastDictation() }
+        islandVM.onRequestAccessibility = { [weak self] in
+            HeyDivePermissionManager.triggerAccessibilityPermissionAction()
+            self?.showTemporaryStatus("请勾选辅助", duration: 1.6)
         }
+        islandVM.onToggleConnect = { [weak self] in self?.onToggleConnect() }
+        islandVM.onToggleMicMute = { [weak self] in self?.onToggleMicMute() }
+        islandVM.onTogglePromptDrawer = { [weak self] in self?.onTogglePromptDrawer() }
+        islandVM.onSelectVoice = { [weak self] voiceId in self?.selectVoice(voiceId) }
+        islandVM.onPreviewVoice = { [weak self] voiceId in self?.previewVoice(voiceId) }
+        islandVM.onToggleCaptions = { [weak self] on in self?.setCaptionsEnabled(on) }
+        islandVM.onToggleHotkey = { [weak self] on in self?.setGlobalHotkeyEnabled(on) }
+        islandVM.onToggleInputControl = { [weak self] on in self?.setInputControlEnabled(on) }
+        islandVM.onToggleHighRiskGuard = { [weak self] on in self?.setHighRiskGuardEnabled(on) }
+        islandVM.onWizard = { [weak self] in
+            self?.collapseExpandedPanel()
+            self?.onOpenWizardMenu()
+        }
+        islandVM.onResetPosition = { [weak self] in self?.resetCapsulePosition() }
+        islandVM.onOpenLogs = { [weak self] in
+            self?.collapseExpandedPanel()
+            self?.onOpenLogsMenu()
+        }
+        islandVM.onQuit = { [weak self] in
+            self?.collapseExpandedPanel()
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func syncViewModelFromState() {
+        islandVM.mode = currentMode
+        islandVM.selectedVoice = selectedVoice
+        islandVM.previewingVoice = previewingVoice
+        islandVM.captionsEnabled = captionsEnabled
+        islandVM.globalHotkeyEnabled = globalHotkeyEnabled
+        islandVM.allowInputControl = allowInputControl
+        islandVM.guardHighRiskApps = guardHighRiskApps
+        islandVM.isConnecting = isConnecting
+        islandVM.isConnected = isConnected
+        islandVM.isMicMuted = isMicMuted
     }
 
     private func setupMainMenu() {
@@ -238,25 +284,47 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    // MARK: - Minimalist 264x44 Seamless Stadium Pill
+    // MARK: - Unified SwiftUI Dynamic Island on Fixed Top-Anchored Transparent Stage
 
-    private func setupMinimalFloatingPill(screen: NSScreen) {
-        let w: CGFloat = 264
-        let h: CGFloat = 44
-        let savedX = UserDefaults.standard.object(forKey: "heydive_pill_x") as? CGFloat
-        let savedY = UserDefaults.standard.object(forKey: "heydive_pill_y") as? CGFloat
-        let defaultX = screen.frame.midX - w / 2
-        let defaultY = screen.visibleFrame.maxY - h - 10
-        let x = savedX ?? defaultX
-        let y = savedY ?? defaultY
+    private func stageSize(expanded: Bool, active: Bool) -> NSSize {
+        if expanded { return NSSize(width: 352, height: 424) }
+        if active { return NSSize(width: 306, height: 76) }
+        return NSSize(width: 248, height: 76)
+    }
 
+    private func currentVisibleIslandFrame() -> NSRect {
+        let w: CGFloat = islandVM.isExpanded ? 312 : (islandVM.isActive ? 268 : 178)
+        let h: CGFloat = islandVM.isExpanded
+            ? (currentMode == .dictate ? 226 : (currentMode == .screen ? 382 : 344))
+            : 40
+        return NSRect(x: round(pillCenterX - w * 0.5), y: round(pillTopY - h), width: w, height: h)
+    }
+
+    private func setupUnifiedDynamicIsland(screen: NSScreen) {
+        let sz = stageSize(expanded: false, active: false)
+        if let savedCenterX = UserDefaults.standard.object(forKey: "heydive_pill_center_x") as? CGFloat {
+            pillCenterX = savedCenterX
+        } else if let legacyX = UserDefaults.standard.object(forKey: "heydive_pill_x") as? CGFloat {
+            pillCenterX = legacyX + 96
+        } else {
+            pillCenterX = screen.frame.midX
+        }
+        if let savedTopY = UserDefaults.standard.object(forKey: "heydive_pill_top_y") as? CGFloat {
+            pillTopY = savedTopY
+        } else if let legacyY = UserDefaults.standard.object(forKey: "heydive_pill_y") as? CGFloat {
+            pillTopY = legacyY + 40
+        } else {
+            pillTopY = screen.visibleFrame.maxY - 10
+        }
+
+        let initialRect = stageFrame(size: sz)
         capsulePanel = FloatingGlassPanel(
-            contentRect: NSRect(x: x, y: y, width: w, height: h),
+            contentRect: initialRect,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        capsulePanel.isMovableByWindowBackground = true
+        capsulePanel.isMovableByWindowBackground = false
         capsulePanel.becomesKeyOnlyIfNeeded = true
         capsulePanel.hidesOnDeactivate = false
         capsulePanel.isFloatingPanel = true
@@ -264,80 +332,142 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         capsulePanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         capsulePanel.isOpaque = false
         capsulePanel.backgroundColor = .clear
-        capsulePanel.hasShadow = true
+        capsulePanel.hasShadow = false
+
+        islandHostingView = DraggableIslandHostingView(rootView: DynamicIslandView(vm: islandVM))
+        islandHostingView.frame = NSRect(origin: .zero, size: sz)
+        islandHostingView.autoresizingMask = [.width, .height]
+        islandHostingView.wantsLayer = true
+        islandHostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        islandHostingView.addSubview(transport.webView)
+
+        capsulePanel.contentView = islandHostingView
+        capsulePanel.orderFrontRegardless()
 
         NotificationCenter.default.addObserver(
             forName: NSWindow.didMoveNotification,
             object: capsulePanel,
             queue: .main
         ) { [weak self] _ in
-            guard let self = self else { return }
-            let origin = self.capsulePanel.frame.origin
-            UserDefaults.standard.set(origin.x, forKey: "heydive_pill_x")
-            UserDefaults.standard.set(origin.y, forKey: "heydive_pill_y")
+            guard let self = self, !self.isProgrammaticStageResize else { return }
+            self.pillCenterX = self.capsulePanel.frame.midX
+            self.pillTopY = self.capsulePanel.frame.maxY - self.topStagePad
+            UserDefaults.standard.set(self.pillCenterX, forKey: "heydive_pill_center_x")
+            UserDefaults.standard.set(self.pillTopY, forKey: "heydive_pill_top_y")
             self.repositionPromptDrawer()
             self.wizardWindow?.repositionIfVisible()
         }
+    }
 
-        let effect = FrostedGlassView(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2)
+    private func stageFrame(size: NSSize) -> NSRect {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        var x = round(pillCenterX - size.width * 0.5)
+        var maxY = round(pillTopY + topStagePad)
+        if let vf = screen?.visibleFrame {
+            let maxVisibleW: CGFloat = 304
+            let minCenterX = vf.minX + maxVisibleW * 0.5 + 8
+            let maxCenterX = vf.maxX - maxVisibleW * 0.5 - 8
+            let clampedCenter = max(minCenterX, min(pillCenterX, maxCenterX))
+            x = round(clampedCenter - size.width * 0.5)
+            maxY = min(maxY, vf.maxY - 2)
+        }
+        return NSRect(x: x, y: maxY - size.height, width: size.width, height: size.height)
+    }
 
-        // Left: Status Dot + Label / Timer
-        statusDotView = NSView(frame: NSRect(x: 14, y: 18, width: 8, height: 8))
-        statusDotView.wantsLayer = true
-        statusDotView.layer?.cornerRadius = 4
-        statusDotView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
-        effect.addSubview(statusDotView)
+    private func setStageSize(expanded: Bool, active: Bool) {
+        let sz = stageSize(expanded: expanded, active: active)
+        let rect = stageFrame(size: sz)
+        isProgrammaticStageResize = true
+        capsulePanel.setFrame(rect, display: true)
+        islandHostingView.frame = NSRect(origin: .zero, size: sz)
+        isProgrammaticStageResize = false
+    }
 
-        statusLabel = NSTextField(labelWithString: "HeyDive")
-        statusLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
-        statusLabel.textColor = NSColor.white.withAlphaComponent(0.92)
-        statusLabel.frame = NSRect(x: 28, y: 12, width: 66, height: 18)
-        effect.addSubview(statusLabel)
+    private func toggleExpandedPanel() {
+        if islandVM.isExpanded {
+            collapseExpandedPanel()
+        } else {
+            expandPanel()
+        }
+    }
 
-        // Icon 1: Microphone Mute / Unmute
-        micBtn = CircleIconButton(
-            frame: NSRect(x: 98, y: 7, width: 30, height: 30),
-            symbol: "mic.fill",
-            tooltip: "麦克风静音开关",
-            target: self,
-            action: #selector(onToggleMicMute)
-        )
-        effect.addSubview(micBtn)
+    private func expandPanel() {
+        stageCollapseWorkItem?.cancel()
+        stageCollapseWorkItem = nil
+        hidePromptDrawer()
+        islandVM.hasAccessibilityPermission = HeyDivePermissionManager.hasAccessibilityPermission()
+        setStageSize(expanded: true, active: islandVM.isActive)
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.79)) {
+            islandVM.isExpanded = true
+        }
+        installOutsideClickMonitor()
+    }
 
-        // Icon 2: Quick Text Input Drawer Toggle
-        textBtn = CircleIconButton(
-            frame: NSRect(x: 132, y: 7, width: 30, height: 30),
-            symbol: "character.bubble",
-            tooltip: "文字输入指令",
-            target: self,
-            action: #selector(onTogglePromptDrawer)
-        )
-        effect.addSubview(textBtn)
+    private func collapseExpandedPanel() {
+        removeOutsideClickMonitor()
+        guard islandVM.isExpanded else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            islandVM.isExpanded = false
+        }
+        let activeSnapshot = islandVM.isActive
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.islandVM.isExpanded else { return }
+            self.setStageSize(expanded: false, active: self.islandVM.isActive || activeSnapshot)
+        }
+        stageCollapseWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
+    }
 
-        // Icon 3: Compact Overflow Menu
-        menuBtn = CircleIconButton(
-            frame: NSRect(x: 166, y: 7, width: 30, height: 30),
-            symbol: "ellipsis",
-            tooltip: "更多选项与设置",
-            target: self,
-            action: #selector(onShowOverflowMenu)
-        )
-        effect.addSubview(menuBtn)
+    private func installOutsideClickMonitor() {
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self = self, self.islandVM.isExpanded else { return }
+            let pt = NSEvent.mouseLocation
+            if !self.currentVisibleIslandFrame().insetBy(dx: -8, dy: -8).contains(pt) {
+                DispatchQueue.main.async { self.collapseExpandedPanel() }
+            }
+        }
+    }
 
-        // Primary Call / Hangup Pill Button
-        callBtn = FirstClickButton(frame: NSRect(x: 202, y: 7, width: 54, height: 30))
-        callBtn.isBordered = false
-        callBtn.wantsLayer = true
-        callBtn.layer?.cornerRadius = 15
-        callBtn.target = self
-        callBtn.action = #selector(onToggleConnect)
-        effect.addSubview(callBtn)
+    private func removeOutsideClickMonitor() {
+        if let m = outsideClickMonitor {
+            NSEvent.removeMonitor(m)
+            outsideClickMonitor = nil
+        }
+    }
 
-        effect.addSubview(transport.webView)
-        updateCallControlsVisual()
-
-        capsulePanel.contentView = effect
-        capsulePanel.orderFrontRegardless()
+    private func setupDragAndClickMonitors() {
+        dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] ev in
+            guard let self = self, ev.window === self.capsulePanel else { return ev }
+            switch ev.type {
+            case .leftMouseDown:
+                self.dragDownScreenPoint = NSEvent.mouseLocation
+                self.dragDownEvent = ev
+                self.isDraggingPanel = false
+                return ev
+            case .leftMouseDragged:
+                guard !self.isDraggingPanel,
+                      let startPt = self.dragDownScreenPoint,
+                      let startEv = self.dragDownEvent else { return ev }
+                let cur = NSEvent.mouseLocation
+                if hypot(cur.x - startPt.x, cur.y - startPt.y) > 4.5 {
+                    self.isDraggingPanel = true
+                    self.capsulePanel.performDrag(with: startEv)
+                    self.dragDownScreenPoint = nil
+                    self.dragDownEvent = nil
+                    return nil
+                }
+                return ev
+            case .leftMouseUp:
+                let wasDrag = self.isDraggingPanel
+                self.isDraggingPanel = false
+                self.dragDownScreenPoint = nil
+                self.dragDownEvent = nil
+                return wasDrag ? nil : ev
+            default:
+                return ev
+            }
+        }
     }
 
     private func setupPromptDrawer(screen: NSScreen) {
@@ -359,7 +489,6 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         promptDrawerPanel.hasShadow = true
 
         let effect = FrostedGlassView(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 19)
-
         promptField = NSTextField(frame: NSRect(x: 14, y: 8, width: w - 28, height: 22))
         promptField.isBordered = false
         promptField.drawsBackground = false
@@ -370,164 +499,84 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         promptField.target = self
         promptField.action = #selector(onSubmitPromptField)
         effect.addSubview(promptField)
-
         promptDrawerPanel.contentView = effect
     }
 
     private func repositionPromptDrawer() {
-        guard let pillFrame = capsulePanel?.frame, let drawer = promptDrawerPanel else { return }
-        let dw = drawer.frame.width
-        let dh = drawer.frame.height
-        let nx = pillFrame.midX - dw / 2
-        let ny = pillFrame.minY - dh - 8
-        drawer.setFrameOrigin(NSPoint(x: nx, y: ny))
+        guard let drawer = promptDrawerPanel else { return }
+        let island = currentVisibleIslandFrame()
+        drawer.setFrameOrigin(NSPoint(x: round(island.midX - drawer.frame.width * 0.5), y: round(island.minY - drawer.frame.height - 8)))
     }
 
-    private func updateCallControlsVisual() {
-        if isMicMuted {
-            micBtn.setSymbol("mic.slash.fill")
-            micBtn.bgTint = NSColor(calibratedRed: 0.96, green: 0.26, blue: 0.24, alpha: 1)
-            micBtn.bgAlpha = 0.28
-            micBtn.iconTint = NSColor(calibratedRed: 1.0, green: 0.45, blue: 0.42, alpha: 1)
-        } else {
-            micBtn.setSymbol("mic.fill")
-            micBtn.bgTint = .white
-            micBtn.bgAlpha = 0.11
-            micBtn.iconTint = .white
-        }
-
-        let active = isConnected || isConnecting
-        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .bold)
-        if active {
-            callBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.94, green: 0.24, blue: 0.22, alpha: 0.95).cgColor
-            callBtn.image = NSImage(systemSymbolName: "phone.down.fill", accessibilityDescription: "结束会话")?.withSymbolConfiguration(cfg)
-            callBtn.contentTintColor = .white
-            callBtn.title = ""
-            callBtn.imagePosition = .imageOnly
-            callBtn.toolTip = "结束实时协作 (⌘⇧. / 双击 Esc)"
-        } else {
-            callBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.15, green: 0.78, blue: 0.44, alpha: 0.94).cgColor
-            callBtn.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "开始实时协作")?.withSymbolConfiguration(cfg)
-            callBtn.contentTintColor = .white
-            callBtn.title = ""
-            callBtn.imagePosition = .imageOnly
-            callBtn.toolTip = "开始实时协作"
-        }
-    }
-
-    private func refreshRestingStatusDisplay() {
-        if isConnected {
-            let green = NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.54, alpha: 1)
-            statusDotView.layer?.backgroundColor = green.cgColor
-            setDotBreathing(enabled: true, color: green)
-            if let start = sessionStartUptime {
-                let elapsed = max(0, Int(ProcessInfo.processInfo.systemUptime - start))
-                statusLabel.stringValue = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
-            } else {
-                statusLabel.stringValue = "00:00"
-            }
-        } else if isConnecting {
-            let cyan = NSColor(calibratedRed: 0.25, green: 0.76, blue: 0.98, alpha: 1)
-            statusDotView.layer?.backgroundColor = cyan.cgColor
-            setDotBreathing(enabled: true, color: cyan)
-            statusLabel.stringValue = "连接中…"
-        } else {
-            setDotBreathing(enabled: false, color: .white)
-            statusDotView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.45).cgColor
-            statusLabel.stringValue = currentMode == .voice ? "HeyDive · 语音" : "HeyDive"
-        }
-    }
-
-    private func setDotBreathing(enabled: Bool, color: NSColor) {
-        guard let layer = statusDotView.layer else { return }
-        if enabled {
-            layer.shadowColor = color.cgColor
-            layer.shadowRadius = 5
-            layer.shadowOpacity = 0.85
-            layer.shadowOffset = .zero
-            if layer.animation(forKey: "heydive_breathe") == nil {
-                let anim = CABasicAnimation(keyPath: "opacity")
-                anim.fromValue = 1.0
-                anim.toValue = 0.42
-                anim.duration = 1.15
-                anim.autoreverses = true
-                anim.repeatCount = .infinity
-                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                layer.add(anim, forKey: "heydive_breathe")
-            }
-        } else {
-            layer.removeAnimation(forKey: "heydive_breathe")
-            layer.shadowOpacity = 0
-            layer.opacity = 1.0
-        }
-    }
-
-    private func showTemporaryStatus(_ text: String, dotColor: NSColor, duration: TimeInterval = 1.6) {
+    private func showTemporaryStatus(_ text: String, duration: TimeInterval = 1.4) {
         toastGeneration &+= 1
         let gen = toastGeneration
-        toastUntilUptime = ProcessInfo.processInfo.systemUptime + duration
-        statusDotView.layer?.backgroundColor = dotColor.cgColor
-        statusLabel.stringValue = text
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.02) { [weak self] in
-            guard let self = self, self.toastGeneration == gen else { return }
-            self.toastUntilUptime = 0
-            self.refreshRestingStatusDisplay()
+        toastClearWorkItem?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+            islandVM.statusToast = text
         }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.toastGeneration == gen else { return }
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                self.islandVM.statusToast = nil
+            }
+        }
+        toastClearWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     private func startSessionTimer() {
         if sessionStartUptime == nil {
             sessionStartUptime = ProcessInfo.processInfo.systemUptime
         }
+        islandVM.elapsedSeconds = 0
         sessionTimer?.invalidate()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            guard ProcessInfo.processInfo.systemUptime >= self.toastUntilUptime else { return }
-            self.refreshRestingStatusDisplay()
+            guard let self = self, let start = self.sessionStartUptime else { return }
+            let elapsed = max(0, Int(ProcessInfo.processInfo.systemUptime - start))
+            if self.islandVM.elapsedSeconds != elapsed {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    self.islandVM.elapsedSeconds = elapsed
+                }
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         sessionTimer = timer
-        toastUntilUptime = 0
-        refreshRestingStatusDisplay()
     }
 
     private func stopSessionTimer() {
         sessionTimer?.invalidate()
         sessionTimer = nil
         sessionStartUptime = nil
+        islandVM.elapsedSeconds = 0
     }
 
-    // MARK: - Actions & Menu
+    // MARK: - Actions & Preferences
 
-    @objc private func onToggleMicMute() {
+    private func onToggleMicMute() {
         isMicMuted.toggle()
+        islandVM.isMicMuted = isMicMuted
         transport.setMicMuted(isMicMuted)
-        updateCallControlsVisual()
         HeyDiveLogger.info("audio.mic_mute_toggled", fields: ["muted": isMicMuted])
-        showTemporaryStatus(
-            isMicMuted ? "已静音" : "麦克风开",
-            dotColor: isMicMuted
-                ? NSColor(calibratedRed: 0.96, green: 0.35, blue: 0.32, alpha: 1)
-                : NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.54, alpha: 1),
-            duration: 1.2
-        )
+        showTemporaryStatus(isMicMuted ? "已静音" : "已开麦", duration: 1.1)
     }
 
-    @objc private func onTogglePromptDrawer() {
+    private func onTogglePromptDrawer() {
         if promptDrawerPanel.isVisible {
             hidePromptDrawer()
         } else {
+            collapseExpandedPanel()
             repositionPromptDrawer()
             promptDrawerPanel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             promptDrawerPanel.makeFirstResponder(promptField)
-            textBtn.bgAlpha = 0.26
+            islandVM.promptDrawerOpen = true
         }
     }
 
     private func hidePromptDrawer() {
-        promptDrawerPanel.orderOut(nil)
-        textBtn.bgAlpha = 0.11
+        promptDrawerPanel?.orderOut(nil)
+        islandVM.promptDrawerOpen = false
     }
 
     @objc private func onSubmitPromptField() {
@@ -539,78 +588,317 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             HeyDiveLogger.info("input.text_sent", fields: ["chars": text.count])
             transport.sendText(text)
         } else {
-            showTemporaryStatus("请先开始", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1))
+            showTemporaryStatus("请先开始")
         }
     }
 
-    @objc private func onShowOverflowMenu() {
-        let menu = NSMenu()
+    private func handlePrimaryIdleAction() {
+        if currentMode == .dictate {
+            toggleVoiceDictation()
+        } else {
+            onToggleConnect()
+        }
+    }
 
-        let screenModeItem = NSMenuItem(title: "模式：看屏协作", action: #selector(onSelectScreenMode), keyEquivalent: "")
-        screenModeItem.target = self
-        screenModeItem.state = currentMode == .screen ? .on : .off
-        menu.addItem(screenModeItem)
+    private func copyLastDictation() {
+        let txt = islandVM.lastDictationText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(txt, forType: .string)
+        showTemporaryStatus("已复制", duration: 1.0)
+    }
 
-        let voiceModeItem = NSMenuItem(title: "模式：纯语音对话（免录屏）", action: #selector(onSelectVoiceMode), keyEquivalent: "")
-        voiceModeItem.target = self
-        voiceModeItem.state = currentMode == .voice ? .on : .off
-        menu.addItem(voiceModeItem)
+    private func setupGlobalHotkey() {
+        globalHotKey.onTrigger = { [weak self] in
+            guard let self = self, self.globalHotkeyEnabled else { return }
+            if self.currentMode == .dictate && !self.isConnected && !self.isConnecting {
+                self.switchSessionMode(.voice)
+            }
+            self.onToggleConnect()
+        }
+        globalHotKey.onDictationKeyDown = { [weak self] in
+            guard let self = self, self.globalHotkeyEnabled else { return }
+            if self.islandVM.isTranscribing { return }
+            if self.islandVM.isDictating {
+                self.finishAndTranscribeDictation()
+                return
+            }
+            self.dictationKeyDownAt = ProcessInfo.processInfo.systemUptime
+            self.startVoiceDictation()
+        }
+        globalHotKey.onDictationKeyUp = { [weak self] in
+            guard let self = self, self.globalHotkeyEnabled, self.islandVM.isDictating else { return }
+            let heldSec = ProcessInfo.processInfo.systemUptime - self.dictationKeyDownAt
+            // Hold >= 0.38s -> Push-to-Talk auto-submit on release; quick tap -> stay recording until next tap.
+            if heldSec >= 0.38 {
+                self.finishAndTranscribeDictation()
+            }
+        }
+        if globalHotkeyEnabled {
+            globalHotKey.start()
+        }
+    }
 
-        menu.addItem(.separator())
+    private func toggleVoiceDictation() {
+        if islandVM.isTranscribing { return }
+        if islandVM.isDictating {
+            finishAndTranscribeDictation()
+        } else {
+            startVoiceDictation()
+        }
+    }
 
-        let inputItem = NSMenuItem(title: "允许键鼠协同操作", action: #selector(onToggleAllowInputMenu), keyEquivalent: "")
-        inputItem.target = self
-        inputItem.state = allowInputControl ? .on : .off
-        menu.addItem(inputItem)
+    private func startVoiceDictation() {
+        guard !isConnected && !isConnecting else {
+            showTemporaryStatus("通话中", duration: 1.1)
+            return
+        }
+        let apiKey = HeyDiveConfigStore.loadAPIKey()
+        guard !apiKey.isEmpty else {
+            wizardWindow.present(connectAfterFinish: false, forceEditCredentials: true)
+            return
+        }
+        collapseExpandedPanel()
+        transport.stopVoicePreview()
 
-        let safetyItem = NSMenuItem(title: "终端与密码框安全护栏", action: #selector(onToggleSafetyMenu), keyEquivalent: "")
-        safetyItem.target = self
-        safetyItem.state = guardHighRiskApps ? .on : .off
-        menu.addItem(safetyItem)
-
-        let clearItem = NSMenuItem(title: "清空屏幕画板标注", action: #selector(onClearCanvas), keyEquivalent: "")
-        clearItem.target = self
-        menu.addItem(clearItem)
-
-        menu.addItem(.separator())
-
-        let permItem = NSMenuItem(title: "系统权限检查与引导…", action: #selector(onOpenWizardMenu), keyEquivalent: "")
-        permItem.target = self
-        menu.addItem(permItem)
-
-        let credItem = NSMenuItem(title: "连接线路与密钥设置…", action: #selector(onOpenCredentialsMenu), keyEquivalent: "")
-        credItem.target = self
-        menu.addItem(credItem)
-
-        let logItem = NSMenuItem(title: "查看本地会话日志…", action: #selector(onOpenLogsMenu), keyEquivalent: "")
-        logItem.target = self
-        menu.addItem(logItem)
-
-        menu.addItem(.separator())
-
-        if isConnected || isConnecting {
-            let stopItem = NSMenuItem(title: "结束当前会话 (⌘⇧.)", action: #selector(onEmergencyStopMenu), keyEquivalent: "")
-            stopItem.target = self
-            menu.addItem(stopItem)
+        let begin: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            do {
+                self.dictationOriginBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                self.dictationSessionGen = self.transcriptCommitter.beginNewSession()
+                self.dictationHadProgressiveChunks = false
+                try self.dictationRecorder.startRecording()
+                self.dictationStartUptime = ProcessInfo.processInfo.systemUptime
+                self.islandVM.elapsedSeconds = 0
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.79)) {
+                    self.islandVM.isDictating = true
+                    self.islandVM.isTranscribing = false
+                }
+                self.dictationTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                    guard let self = self, let start = self.dictationStartUptime, self.islandVM.isDictating else { return }
+                    let secs = max(0, Int(ProcessInfo.processInfo.systemUptime - start))
+                    if self.islandVM.elapsedSeconds != secs {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            self.islandVM.elapsedSeconds = secs
+                        }
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                self.dictationTimer = timer
+                HeyDiveLogger.info("dictation.started", fields: ["origin_app": self.dictationOriginBundleId ?? ""])
+            } catch {
+                HeyDiveLogger.error("dictation.start_failed", fields: ["error": error.localizedDescription])
+                self.showTemporaryStatus("麦克风失败", duration: 1.8)
+            }
         }
 
-        let aboutItem = NSMenuItem(title: "关于 HeyDive…", action: #selector(onShowAboutMenu), keyEquivalent: "")
-        aboutItem.target = self
-        menu.addItem(aboutItem)
-
-        let quitItem = NSMenuItem(title: "退出 HeyDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quitItem)
-
-        let pt = NSPoint(x: 0, y: -6)
-        menu.popUp(positioning: nil, at: pt, in: menuBtn)
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            begin()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                DispatchQueue.main.async {
+                    if granted { begin() } else { self.showTemporaryStatus("无麦权限", duration: 1.8) }
+                }
+            }
+        default:
+            showTemporaryStatus("无麦权限", duration: 1.8)
+        }
     }
 
-    @objc private func onSelectScreenMode() {
-        switchSessionMode(.screen)
+    private func cancelVoiceDictation() {
+        dictationTimer?.invalidate()
+        dictationTimer = nil
+        dictationStartUptime = nil
+        dictationOriginBundleId = nil
+        dictationSessionGen = transcriptCommitter.beginNewSession()
+        dictationHadProgressiveChunks = false
+        dictationRecorder.cancelRecording()
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            islandVM.isDictating = false
+            islandVM.isTranscribing = false
+            islandVM.audioLevel = 0
+            islandVM.elapsedSeconds = 0
+        }
     }
 
-    @objc private func onSelectVoiceMode() {
-        switchSessionMode(.voice)
+    private func finishAndTranscribeDictation() {
+        dictationTimer?.invalidate()
+        dictationTimer = nil
+        dictationStartUptime = nil
+        let hadProgressive = dictationHadProgressiveChunks
+        let gen = dictationSessionGen
+
+        guard let result = dictationRecorder.finishRecordingWAV(hadProgressiveChunks: hadProgressive) else {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                islandVM.isDictating = false
+                islandVM.isTranscribing = transcriptCommitter.hasInFlightChunks
+                islandVM.audioLevel = transcriptCommitter.hasInFlightChunks ? 0.25 : 0
+                islandVM.elapsedSeconds = 0
+            }
+            if !hadProgressive {
+                showTemporaryStatus("时间过短", duration: 1.0)
+            } else if !transcriptCommitter.hasInFlightChunks {
+                showTemporaryStatus("已上屏", duration: 1.0)
+            }
+            return
+        }
+
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            islandVM.isDictating = false
+            islandVM.isTranscribing = true
+            islandVM.audioLevel = 0.28
+        }
+
+        submitDictationChunk(
+            generation: gen,
+            wavData: result.wavData,
+            durationSec: result.durationSec,
+            isFinalChunk: true
+        )
+    }
+
+    private func submitDictationChunk(generation: UInt64, wavData: Data, durationSec: Double, isFinalChunk: Bool) {
+        guard let seq = transcriptCommitter.allocateSeq(for: generation) else { return }
+        let baseUrl = HeyDiveConfigStore.loadEndpoint()
+        let endpoints = HeyDiveConfigStore.fallbackEndpoints(primary: baseUrl)
+        let apiKey = HeyDiveConfigStore.loadAPIKey()
+        let contextPrompt = transcriptCommitter.recentContextPrompt(maxChars: 80)
+
+        Task {
+            let transcribeRes = await VoiceDictationRecorder.transcribe(
+                wavData: wavData,
+                endpoints: endpoints,
+                apiKey: apiKey,
+                prompt: contextPrompt
+            )
+            await MainActor.run {
+                guard generation == self.dictationSessionGen else { return }
+                switch transcribeRes {
+                case let .success(text):
+                    let readyChunks = self.transcriptCommitter.receive(generation: generation, seq: seq, text: text)
+                    self.commitReadyDictationChunks(readyChunks, durationSec: durationSec, isFinalChunk: isFinalChunk)
+                case let .failure(err):
+                    let readyChunks = self.transcriptCommitter.receive(generation: generation, seq: seq, text: nil)
+                    if !readyChunks.isEmpty {
+                        self.commitReadyDictationChunks(readyChunks, durationSec: durationSec, isFinalChunk: isFinalChunk)
+                    }
+                    HeyDiveLogger.error("dictation.chunk_failed", fields: [
+                        "seq": seq,
+                        "error": err.localizedDescription
+                    ])
+                    if !self.islandVM.isDictating && !self.transcriptCommitter.hasInFlightChunks {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                            self.islandVM.isTranscribing = false
+                            self.islandVM.audioLevel = 0
+                            self.islandVM.elapsedSeconds = 0
+                        }
+                        let msg = err.localizedDescription
+                        if msg.contains("401") {
+                            self.showTemporaryStatus("密钥无效", duration: 1.8)
+                        } else if msg.contains("402") || msg.contains("403") {
+                            self.showTemporaryStatus("余额不足", duration: 1.8)
+                        } else if msg.contains("404") {
+                            self.showTemporaryStatus("未开通STT", duration: 1.8)
+                        } else {
+                            self.showTemporaryStatus("识别失败", duration: 1.8)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func commitReadyDictationChunks(_ chunks: [String], durationSec: Double, isFinalChunk: Bool) {
+        let combined = chunks.joined()
+        let allDone = !islandVM.isDictating && !transcriptCommitter.hasInFlightChunks
+        if allDone {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                islandVM.isTranscribing = false
+                islandVM.audioLevel = 0
+                islandVM.elapsedSeconds = 0
+            }
+        }
+
+        guard !combined.isEmpty else {
+            if allDone && transcriptCommitter.accumulatedText.isEmpty {
+                showTemporaryStatus("未听清", duration: 1.2)
+            }
+            return
+        }
+
+        islandVM.lastDictationText = transcriptCommitter.accumulatedText
+        let currentBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let decision = FrontmostAppGuard.evaluate(
+            originBundleId: dictationOriginBundleId,
+            currentBundleId: currentBundle,
+            hasAccessibility: HeyDivePermissionManager.hasAccessibilityPermission()
+        )
+
+        switch decision {
+        case .pasteDirectly:
+            _ = inputEngine.pasteTextAtCursor(combined)
+            HeyDiveLogger.info("dictation.committed", fields: [
+                "duration_sec": String(format: "%.2f", durationSec),
+                "chars": combined.count,
+                "mode": "paste_direct",
+                "progressive": !isFinalChunk
+            ])
+            if allDone {
+                showTemporaryStatus("已上屏", duration: 1.1)
+            }
+        case .copyOnlyWindowChanged:
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(transcriptCommitter.accumulatedText, forType: .string)
+            HeyDiveLogger.info("dictation.committed", fields: [
+                "chars": combined.count,
+                "mode": "copy_window_changed",
+                "origin": dictationOriginBundleId ?? "",
+                "current": currentBundle ?? ""
+            ])
+            showTemporaryStatus("换窗已复制", duration: 1.5)
+        case .copyOnlyNoAccessibility:
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(transcriptCommitter.accumulatedText, forType: .string)
+            HeyDiveLogger.info("dictation.committed", fields: [
+                "chars": combined.count,
+                "mode": "copy_no_ax"
+            ])
+            if allDone {
+                showTemporaryStatus("已复制⌘V", duration: 1.3)
+            }
+        }
+    }
+
+    private func onToggleVisionLens() {
+        let nextMode: HeyDiveSessionMode = (currentMode == .voice) ? .screen : .voice
+        if !isConnected && !isConnecting {
+            switchSessionMode(nextMode)
+            showTemporaryStatus(nextMode == .screen ? "看屏已开" : "纯语音", duration: 1.2)
+            return
+        }
+        let hasScreen = HeyDivePermissionManager.hasScreenPermission(verifiedInSession: screenCaptureVerified)
+        let missingAX = allowInputControl && !HeyDivePermissionManager.hasAccessibilityPermission()
+        if nextMode == .screen && (!hasScreen || missingAX) {
+            emergencyStop(reason: "vision_permission_needed")
+            currentMode = .screen
+            islandVM.mode = .screen
+            HeyDiveConfigStore.saveMode(.screen)
+            wizardWindow.present(connectAfterFinish: true)
+            return
+        }
+        emergencyStop(reason: "live_vision_toggle")
+        currentMode = nextMode
+        islandVM.mode = nextMode
+        HeyDiveConfigStore.saveMode(nextMode)
+        showTemporaryStatus(nextMode == .screen ? "切至看屏" : "切纯语音", duration: 1.2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.startLiveSession()
+        }
     }
 
     private func switchSessionMode(_ mode: HeyDiveSessionMode) {
@@ -619,33 +907,92 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             emergencyStop(reason: "mode_switch")
         }
         currentMode = mode
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.79)) {
+            islandVM.mode = mode
+        }
         HeyDiveConfigStore.saveMode(mode)
         HeyDiveLogger.info("session.mode_switched", fields: ["mode": mode.rawValue])
-        refreshRestingStatusDisplay()
-        showTemporaryStatus(
-            mode == .voice ? "已切至纯语音" : "已切至看屏",
-            dotColor: NSColor(calibratedRed: 0.25, green: 0.76, blue: 0.98, alpha: 1),
-            duration: 1.6
+        if mode == .voice {
+            scheduleVoicePrewarm(delay: 0.15)
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            }
+        }
+    }
+
+    private func selectVoice(_ voiceId: String) {
+        let norm = voiceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return }
+        selectedVoice = norm
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+            islandVM.selectedVoice = norm
+        }
+        HeyDiveConfigStore.saveVoice(norm)
+        HeyDiveLogger.info("voice.selected", fields: ["voice": norm])
+    }
+
+    private func previewVoice(_ voiceId: String) {
+        let norm = voiceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return }
+        let apiKey = HeyDiveConfigStore.loadAPIKey()
+        let baseUrl = HeyDiveConfigStore.loadEndpoint()
+        transport.previewVoice(
+            baseUrl: baseUrl,
+            fallbackUrls: HeyDiveConfigStore.fallbackEndpoints(primary: baseUrl),
+            apiKey: apiKey,
+            voice: norm
         )
     }
 
-    @objc private func onToggleAllowInputMenu() {
-        allowInputControl.toggle()
-        HeyDiveLogger.info("policy.allow_input_toggled", fields: ["enabled": allowInputControl])
+    private func setCaptionsEnabled(_ enabled: Bool) {
+        captionsEnabled = enabled
+        islandVM.captionsEnabled = enabled
+        HeyDiveConfigStore.saveCaptionsEnabled(enabled)
+        if !enabled { captionStripPanel?.hideImmediately() }
     }
 
-    @objc private func onToggleSafetyMenu() {
-        guardHighRiskApps.toggle()
-        inputEngine.courtesyPolicy.guardHighRiskApps = guardHighRiskApps
-        HeyDiveLogger.info("policy.high_risk_guard_toggled", fields: ["enabled": guardHighRiskApps])
+    private func setGlobalHotkeyEnabled(_ enabled: Bool) {
+        globalHotkeyEnabled = enabled
+        islandVM.globalHotkeyEnabled = enabled
+        HeyDiveConfigStore.saveGlobalHotkeyEnabled(enabled)
+        if enabled { globalHotKey.start() } else { globalHotKey.stop() }
+    }
+
+    private func setInputControlEnabled(_ enabled: Bool) {
+        if enabled && !HeyDivePermissionManager.hasAccessibilityPermission() {
+            allowInputControl = false
+            islandVM.allowInputControl = false
+            collapseExpandedPanel()
+            showTemporaryStatus("需辅助功能", duration: 1.8)
+            wizardWindow.present(connectAfterFinish: false, forceEditCredentials: false, manualInspection: true)
+            return
+        }
+        allowInputControl = enabled
+        islandVM.allowInputControl = enabled
+        HeyDiveLogger.info("policy.allow_input_toggled", fields: ["enabled": enabled])
+    }
+
+    private func setHighRiskGuardEnabled(_ enabled: Bool) {
+        guardHighRiskApps = enabled
+        islandVM.guardHighRiskApps = enabled
+        inputEngine.courtesyPolicy.guardHighRiskApps = enabled
+        HeyDiveLogger.info("policy.high_risk_guard_toggled", fields: ["enabled": enabled])
+    }
+
+    private func resetCapsulePosition() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        UserDefaults.standard.removeObject(forKey: "heydive_pill_center_x")
+        UserDefaults.standard.removeObject(forKey: "heydive_pill_top_y")
+        UserDefaults.standard.removeObject(forKey: "heydive_pill_x")
+        UserDefaults.standard.removeObject(forKey: "heydive_pill_y")
+        pillCenterX = screen.frame.midX
+        pillTopY = screen.visibleFrame.maxY - 10
+        setStageSize(expanded: islandVM.isExpanded, active: islandVM.isActive)
+        repositionPromptDrawer()
     }
 
     @objc private func onOpenWizardMenu() {
         wizardWindow.present(connectAfterFinish: false, forceEditCredentials: false, manualInspection: true)
-    }
-
-    @objc private func onOpenCredentialsMenu() {
-        wizardWindow.present(connectAfterFinish: false, forceEditCredentials: true, manualInspection: false)
     }
 
     @objc private func onShowAboutMenu() {
@@ -673,10 +1020,6 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func onClearCanvas() {
-        overlayPanel.canvas.clearAll()
-    }
-
     @objc private func onEmergencyStopMenu() {
         emergencyStop(reason: "user_stop")
     }
@@ -690,8 +1033,15 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             if ev.keyCode == 53 {
+                if self.islandVM.isDictating {
+                    DispatchQueue.main.async { self.cancelVoiceDictation() }
+                    return
+                }
                 if self.promptDrawerPanel?.isVisible == true {
                     DispatchQueue.main.async { self.hidePromptDrawer() }
+                }
+                if self.islandVM.isExpanded {
+                    DispatchQueue.main.async { self.collapseExpandedPanel() }
                 }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - self.lastEscTime < 0.45 && (self.isConnected || self.isConnecting) {
@@ -707,19 +1057,64 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func scheduleVoicePrewarm(delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, !self.isConnected && !self.isConnecting else { return }
+            let apiKey = HeyDiveConfigStore.loadAPIKey()
+            guard !apiKey.isEmpty, self.transport.isEngineReady else { return }
+            let baseUrl = HeyDiveConfigStore.loadEndpoint()
+            self.transport.prewarm(
+                baseUrl: baseUrl,
+                fallbackUrls: HeyDiveConfigStore.fallbackEndpoints(primary: baseUrl),
+                apiKey: apiKey
+            )
+        }
+    }
+
+    private func showCanvasReadyPreview(screen: NSScreen) {
+        let midX = screen.frame.midX
+        let cyan = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 0.95)
+        overlayPanel.canvas.upsertCard(
+            point: CGPoint(x: midX - 160, y: screen.visibleFrame.maxY - 120),
+            text: "HeyDive 透明穿透画板已就绪",
+            color: cyan,
+            fontSize: 14,
+            append: false
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, self.overlayPanel.canvas.penStrokes.isEmpty else { return }
+            self.overlayPanel.canvas.clearAll()
+        }
+    }
+
+    private func scheduleAutoConnect(retriesRemaining: Int) {
+        guard !isConnected && !isConnecting else { return }
+        if transport.isEngineReady {
+            onToggleConnect()
+        } else if retriesRemaining > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.scheduleAutoConnect(retriesRemaining: retriesRemaining - 1)
+            }
+        }
+    }
+
     // MARK: - Session Lifecycle
 
-    @objc private func onToggleConnect() {
+    private func onToggleConnect() {
         if isConnected || isConnecting {
             emergencyStop(reason: "pill_hangup")
             return
         }
         let apiKey = HeyDiveConfigStore.loadAPIKey()
         let hasScreen = HeyDivePermissionManager.hasScreenPermission(verifiedInSession: screenCaptureVerified)
-        if apiKey.isEmpty || (currentMode == .screen && !hasScreen) {
+        let hasAX = HeyDivePermissionManager.hasAccessibilityPermission()
+        let missingAX = allowInputControl && !hasAX
+        if apiKey.isEmpty || (currentMode == .screen && (!hasScreen || missingAX)) {
             HeyDiveLogger.info("session.connect_gated_by_onboarding", fields: [
                 "has_key": !apiKey.isEmpty,
                 "has_screen": hasScreen,
+                "has_ax": hasAX,
+                "allow_input": allowInputControl,
                 "mode": currentMode.rawValue
             ])
             wizardWindow.present(connectAfterFinish: true, forceEditCredentials: apiKey.isEmpty)
@@ -762,9 +1157,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         if !isConnected && !isConnecting && activeSessionId.isEmpty {
             return .terminateNow
         }
-        if pendingTerminate {
-            return .terminateLater
-        }
+        if pendingTerminate { return .terminateLater }
         pendingTerminate = true
         terminateReplied = false
         emergencyStop(reason: "app_terminate")
@@ -800,7 +1193,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             guard !self.readySeen && self.isConnecting && !self.isConnected else { return }
             HeyDiveLogger.warn("session.ready_timeout", fields: ["session_id": self.activeSessionId])
             self.emergencyStop(reason: "ready_timeout")
-            self.showTemporaryStatus("握手超时", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.6)
+            self.showTemporaryStatus("握手超时", duration: 2.4)
         }
         readyWatchdogItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: item)
@@ -814,10 +1207,10 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             guard self.isConnected || self.isConnecting else { return }
             HeyDiveLogger.warn("session.ice_disconnect_timeout", fields: ["session_id": self.activeSessionId])
             self.emergencyStop(reason: "ice_disconnected")
-            self.showTemporaryStatus("连接断开", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.2)
+            self.showTemporaryStatus("连接断开", duration: 2.2)
         }
         iceDisconnectGraceItem = item
-        showTemporaryStatus("网络波动…", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 6.0)
+        showTemporaryStatus("网络波动", duration: 5.5)
         DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: item)
     }
 
@@ -829,20 +1222,31 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private func resetSessionUIState() {
         cancelHandshakeTimers()
         stopSessionTimer()
+        captionStripPanel?.hideImmediately()
+        hidePromptDrawer()
         activeSessionId = ""
         lastTotalBilledSec = 0
         readySeen = false
         isConnecting = false
         isConnected = false
+        islandVM.audioLevel = 0
         inputEngine.releaseAll()
-        updateCallControlsVisual()
-        refreshRestingStatusDisplay()
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+            islandVM.isConnecting = false
+            islandVM.isConnected = false
+        }
+        if !islandVM.isExpanded {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self, !self.islandVM.isExpanded && !self.islandVM.isActive else { return }
+                self.setStageSize(expanded: false, active: false)
+            }
+        }
     }
 
     private func startLiveSession() {
         guard !isConnected && !isConnecting else { return }
         guard transport.isEngineReady else {
-            showTemporaryStatus("稍候重试", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1))
+            showTemporaryStatus("稍候重试")
             return
         }
 
@@ -852,14 +1256,17 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             wizardWindow.present(connectAfterFinish: true, forceEditCredentials: true)
             return
         }
+        collapseExpandedPanel()
+        transport.stopVoicePreview()
 
         connectAttemptSeq &+= 1
         let attemptSeq = connectAttemptSeq
         readySeen = false
         isConnecting = true
-        toastUntilUptime = 0
-        updateCallControlsVisual()
-        refreshRestingStatusDisplay()
+        setStageSize(expanded: false, active: true)
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.79)) {
+            islandVM.isConnecting = true
+        }
 
         HeyDiveLogger.info("session.connecting", fields: [
             "endpoint": baseUrl,
@@ -888,7 +1295,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         effort: "low",
                         width: 0,
                         height: 0,
-                        mode: "voice"
+                        mode: "voice",
+                        voice: self.selectedVoice
                     )
                 }
                 return
@@ -896,9 +1304,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             do {
                 try await capturer.startCapture()
                 let shouldConnect = await MainActor.run { () -> Bool in
-                    guard self.connectAttemptSeq == attemptSeq && self.isConnecting else {
-                        return false
-                    }
+                    guard self.connectAttemptSeq == attemptSeq && self.isConnecting else { return false }
                     self.screenCaptureVerified = true
                     self.transport.connect(
                         baseUrl: baseUrl,
@@ -909,7 +1315,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         effort: "low",
                         width: self.capturer.captureWidth,
                         height: self.capturer.captureHeight,
-                        mode: "screen"
+                        mode: "screen",
+                        voice: self.selectedVoice
                     )
                     return true
                 }
@@ -949,22 +1356,17 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private func handleTransportEvent(_ event: RealtimeTransportEvent) {
         switch event {
         case let .status(text):
-            if isConnecting {
-                statusLabel.stringValue = String(text.prefix(6))
+            if isConnecting && !isConnected {
+                islandVM.statusToast = String(text.prefix(4))
             }
         case let .iceStateChanged(state):
-            HeyDiveLogger.info("session.ice_state", fields: [
-                "session_id": activeSessionId,
-                "state": state
-            ])
+            HeyDiveLogger.info("session.ice_state", fields: ["session_id": activeSessionId, "state": state])
             if state == "connected" || state == "completed" {
                 cancelIceDisconnectGrace()
                 if isConnecting && !isConnected {
-                    // Do NOT mark connected or start timer until session.created (ready) arrives.
-                    statusLabel.stringValue = "通道握手…"
+                    islandVM.statusToast = "握手中"
                 } else if isConnected {
-                    toastUntilUptime = 0
-                    refreshRestingStatusDisplay()
+                    islandVM.statusToast = nil
                 }
             } else if state == "disconnected" {
                 if isConnected || isConnecting {
@@ -973,38 +1375,26 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             } else if state == "failed" || state == "closed" {
                 if isConnected || isConnecting {
                     emergencyStop(reason: state == "failed" ? "ice_failed" : "ice_closed")
-                    showTemporaryStatus("连接断开", dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.2)
+                    showTemporaryStatus("连接断开", duration: 2.2)
                 }
             }
         case .dataChannelOpen:
             HeyDiveLogger.info("session.dc_open", fields: ["session_id": activeSessionId])
             if isConnecting && !isConnected {
-                statusLabel.stringValue = "就绪中…"
+                islandVM.statusToast = "就绪中"
             }
         case let .micStatus(available, reason):
             if !available {
-                HeyDiveLogger.warn("audio.mic_unavailable", fields: [
-                    "session_id": activeSessionId,
-                    "reason": reason
-                ])
+                HeyDiveLogger.warn("audio.mic_unavailable", fields: ["session_id": activeSessionId, "reason": reason])
                 if isConnected || isConnecting {
-                    showTemporaryStatus("无麦·仅听", dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 2.6)
+                    showTemporaryStatus("无麦仅听", duration: 2.4)
                 }
             }
         case let .notice(msg):
-            HeyDiveLogger.warn("session.notice", fields: [
-                "session_id": activeSessionId,
-                "message": msg
-            ])
-            if !msg.isEmpty {
-                showTemporaryStatus(String(msg.prefix(6)), dotColor: NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.18, alpha: 1), duration: 2.2)
-            }
+            HeyDiveLogger.warn("session.notice", fields: ["session_id": activeSessionId, "message": msg])
+            if !msg.isEmpty { showTemporaryStatus(String(msg.prefix(6)), duration: 2.0) }
         case let .dcSendError(op, msg):
-            HeyDiveLogger.warn("datachannel.send_failed", fields: [
-                "session_id": activeSessionId,
-                "op": op,
-                "error": msg
-            ])
+            HeyDiveLogger.warn("datachannel.send_failed", fields: ["session_id": activeSessionId, "op": op, "error": msg])
         case let .sessionCreated(sessionId, heartbeatSec, initialBilledSec):
             activeSessionId = sessionId
             lastTotalBilledSec = initialBilledSec
@@ -1031,26 +1421,38 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             if !isConnected {
                 isConnecting = false
                 isConnected = true
-                updateCallControlsVisual()
+                islandVM.isConnecting = false
+                islandVM.isConnected = true
+                islandVM.statusToast = nil
                 startSessionTimer()
+                if currentMode == .voice {
+                    showTemporaryStatus("请说话", duration: 1.2)
+                }
             }
+        case let .audioLevel(level):
+            if isConnected || isConnecting {
+                islandVM.audioLevel = Double(level)
+            }
+        case let .transcript(role, text, _):
+            if captionsEnabled && (isConnected || isConnecting) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                captionStripPanel?.updateCaption(role: role, text: text, anchorFrame: currentVisibleIslandFrame())
+            }
+        case let .voicePreviewState(voice, playing):
+            previewingVoice = playing ? voice : nil
+            islandVM.previewingVoice = previewingVoice
         case let .disconnected(sessionId, totalBilledSec):
             if !sessionId.isEmpty {
-                HeyDiveLogger.info("session.hangup_settled", fields: [
-                    "session_id": sessionId,
-                    "total_billed_sec": totalBilledSec
-                ])
+                HeyDiveLogger.info("session.hangup_settled", fields: ["session_id": sessionId, "total_billed_sec": totalBilledSec])
             }
             Task { await capturer.stopCapture() }
             resetSessionUIState()
             if pendingTerminate {
                 finishTerminationReply()
+            } else {
+                scheduleVoicePrewarm(delay: 0.5)
             }
         case let .error(msg):
-            HeyDiveLogger.error("session.error", fields: [
-                "session_id": activeSessionId,
-                "message": msg
-            ])
+            HeyDiveLogger.error("session.error", fields: ["session_id": activeSessionId, "message": msg])
             let short: String
             if msg.contains("401") {
                 short = "密钥无效"
@@ -1059,7 +1461,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             } else if msg.contains("403") {
                 short = "无权访问"
             } else if msg.contains("404") {
-                short = "会话已断开"
+                short = "会话已断"
             } else if msg.contains("分组") {
                 short = "分组不支持"
             } else if msg.contains("超时") {
@@ -1072,7 +1474,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             overlayPanel.canvas.clearImmediately()
             Task { await capturer.stopCapture() }
             resetSessionUIState()
-            showTemporaryStatus(short, dotColor: NSColor(calibratedRed: 0.96, green: 0.28, blue: 0.26, alpha: 1), duration: 2.8)
+            showTemporaryStatus(short, duration: 2.6)
         case let .commands(updates, vw, vh, baseUs):
             let allowInput = allowInputControl
             let canvasRef = overlayPanel.canvas
@@ -1102,11 +1504,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         ok = self.inputEngine.executeInputCommand(cmd: cmd, vw: vw, vh: vh, overlay: canvasRef, allowInput: allowInput)
                     }
                     if ok { okCount += 1 }
-                    var item: [String: Any] = [
-                        "command_id": cid,
-                        "status": ok ? "succeeded" : "failed",
-                        "timestamp": baseUs
-                    ]
+                    var item: [String: Any] = ["command_id": cid, "status": ok ? "succeeded" : "failed", "timestamp": baseUs]
                     if !ok { item["code"] = "execution_failed" }
                     results.append(item)
                 }

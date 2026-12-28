@@ -94,6 +94,7 @@ pub struct ConnectParams {
     pub mic_muted: Arc<AtomicBool>,
     pub effort: String,
     pub mode: config::SessionMode,
+    pub voice: String,
 }
 
 #[derive(Clone)]
@@ -397,13 +398,21 @@ async fn run_voice_ws_session(
             });
             return;
         }
-        let ws_url = format!("{}/v1/realtime?model=gpt-realtime", to_ws_base(cand));
+        let voice = if params.voice.trim().is_empty() {
+            "marin"
+        } else {
+            params.voice.trim()
+        };
+        let ws_url = format!("{}/v1/realtime?model=gpt-realtime&voice={}", to_ws_base(cand), voice);
         let Ok(mut req) = ws_url.into_client_request() else {
             last_err = "无效的 WebSocket 地址".to_string();
             continue;
         };
         if let Ok(v) = HeaderValue::from_str(&format!("Bearer {}", params.api_key)) {
             req.headers_mut().insert("Authorization", v);
+        }
+        if let Ok(v) = HeaderValue::from_str(voice) {
+            req.headers_mut().insert("X-Heyroute-Realtime-Voice", v);
         }
         req.headers_mut()
             .insert("OpenAI-Beta", HeaderValue::from_static("realtime=v1"));
@@ -519,11 +528,33 @@ async fn run_voice_ws_session(
                             audio.push_pcm24k_mono(&pcm);
                         }
                     }
+                    "response.audio.done" | "response.output_audio.done" => {
+                        audio.flush_playback_buffer();
+                    }
                     "input_audio_buffer.speech_started" => {
                         audio.clear_playback_buffer();
                         emit(TransportEvent::AudioClear);
                     }
                     "error" => {
+                        let code = val
+                            .pointer("/error/code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let is_fatal = matches!(
+                            code.as_str(),
+                            "insufficient_quota"
+                                | "quota_exceeded"
+                                | "insufficient_user_quota"
+                                | "invalid_api_key"
+                                | "model_not_allowed"
+                                | "realtime_calls_disabled"
+                                | "upstream_connect_failed"
+                                | "upstream_transport"
+                        );
+                        if !is_fatal {
+                            continue;
+                        }
                         let em = val
                             .pointer("/error/message")
                             .or_else(|| val.pointer("/error/code"))

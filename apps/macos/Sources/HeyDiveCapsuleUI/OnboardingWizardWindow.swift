@@ -42,6 +42,8 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     public var anchorFrameProvider: (() -> NSRect?)?
     public var isScreenCaptureVerified: (() -> Bool)?
     public var onComplete: ((Bool) -> Void)?
+    public var onSwitchToVoiceMode: (() -> Void)?
+    public var onSkipAccessibility: (() -> Void)?
 
     public override init() {
         super.init()
@@ -336,7 +338,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
             } else {
                 bodyLabel.stringValue = "让 HeyDive 实时看见桌面并在透明穿透画板上绘制引导（只需授权一次）。"
                 setPrimaryButtonTitle("一键请求屏幕录制授权", green: true)
-                secondaryBtn.title = "稍后再说"
+                secondaryBtn.title = "仅用纯语音对话（免录屏权限）"
             }
 
         case .accessibility:
@@ -455,12 +457,14 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
             if waitingForScreenToggle {
                 relaunchAppForScreenPermission()
             } else {
-                connectOnFinish = false
-                close()
+                manualInspectionMode = false
+                onSwitchToVoiceMode?()
+                triggerAutoCompleteAndDismiss()
             }
 
         case .accessibility:
             HeyDivePermissionManager.markUserSkippedAccessibility()
+            onSkipAccessibility?()
             manualInspectionMode = false
             triggerAutoCompleteAndDismiss()
 

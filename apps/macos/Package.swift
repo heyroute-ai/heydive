@@ -51,6 +51,11 @@ let package = Package(
                 "HeyDiveCapsuleUI"
             ],
             path: "Sources/HeyDiveApp"
+        ),
+        .executableTarget(
+            name: "HeyDiveSelfTest",
+            dependencies: ["HeyDiveCore"],
+            path: "Tests/HeyDiveSelfTest"
         )
     ]
 )

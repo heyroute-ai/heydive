@@ -11,8 +11,10 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let lock = NSLock()
     private var latestJPEG: Data = Data()
-    public private(set) var captureWidth: Int = 1440
-    public private(set) var captureHeight: Int = 900
+    private var latestSeq: UInt64 = 0
+    private var isEncodingFrame = false
+    public private(set) var captureWidth: Int = 1280
+    public private(set) var captureHeight: Int = 800
     public var onStreamStopped: ((Error) -> Void)?
     private let queue = DispatchQueue(label: "ai.heyroute.heydive.scstream", qos: .userInteractive)
 
@@ -26,7 +28,17 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
         return latestJPEG
     }
 
-    public func startCapture(maxLongEdge: Double = 1440.0, fps: Int32 = 12) async throws {
+    /// Returns `(jpegData, seq)` if a newer frame exists than `sinceSeq`; otherwise `(nil, currentSeq)`.
+    public func latestFrameIfNewer(than sinceSeq: UInt64) -> (Data?, UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if latestSeq == 0 || latestSeq == sinceSeq || latestJPEG.isEmpty {
+            return (nil, latestSeq)
+        }
+        return (latestJPEG, latestSeq)
+    }
+
+    public func startCapture(maxLongEdge: Double = 1280.0, fps: Int32 = 15) async throws {
         await stopCapture()
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else {
@@ -51,7 +63,14 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(1, fps))
         cfg.showsCursor = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.queueDepth = 3
+        // Keep queueDepth minimal so ScreenCaptureKit never builds up stale frame backlog.
+        cfg.queueDepth = 2
+
+        lock.withLock {
+            latestJPEG = Data()
+            latestSeq = 0
+            isEncodingFrame = false
+        }
 
         let sc = SCStream(filter: filter, configuration: cfg, delegate: self)
         try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -76,18 +95,35 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // Drop intermediate frames if a previous encode is still in flight so we always encode the freshest frame.
+        lock.lock()
+        if isEncodingFrame {
+            lock.unlock()
+            return
+        }
+        isEncodingFrame = true
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            isEncodingFrame = false
+            lock.unlock()
+        }
+
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
         guard let cgImage = ciContext.createCGImage(ciImage, from: rect) else { return }
 
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.74]
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.62]
         CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return }
 
         lock.lock()
         latestJPEG = data as Data
+        latestSeq &+= 1
         lock.unlock()
     }
 }

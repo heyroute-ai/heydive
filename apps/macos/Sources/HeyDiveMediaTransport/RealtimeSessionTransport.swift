@@ -12,6 +12,9 @@ public enum RealtimeTransportEvent {
     case sessionCreated(sessionId: String, heartbeatSec: Int, initialBilledSec: Int)
     case heartbeat(sessionId: String, deltaSec: Int, totalBilledSec: Int, statusCode: Int)
     case ready
+    case audioLevel(Float)
+    case transcript(role: String, text: String, isFinal: Bool)
+    case voicePreviewState(voice: String, playing: Bool)
     case disconnected(sessionId: String, totalBilledSec: Int)
     case error(String)
     case commands(updates: [[String: Any]], videoWidth: CGFloat, videoHeight: CGFloat, elapsedUs: Int64)
@@ -56,15 +59,24 @@ public final class LoopbackFrameServer {
             let path = firstLine.split(separator: " ").dropFirst().first ?? "/"
 
             if path.hasPrefix("/frame") {
-                let jpg = self.capturer.currentFrameJPEG()
-                if jpg.isEmpty {
+                var sinceSeq: UInt64 = 0
+                if let qRange = path.range(of: "since=") {
+                    let tail = path[qRange.upperBound...]
+                    let numStr = tail.prefix(while: { $0.isNumber })
+                    sinceSeq = UInt64(numStr) ?? 0
+                }
+                let (maybeJpg, seq) = self.capturer.latestFrameIfNewer(than: sinceSeq)
+                if seq == 0 {
                     let hdr = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                     conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                } else {
-                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpg.count)\r\nX-Frame-Width: \(self.capturer.captureWidth)\r\nX-Frame-Height: \(self.capturer.captureHeight)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                } else if let jpg = maybeJpg {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpg.count)\r\nX-Frame-Width: \(self.capturer.captureWidth)\r\nX-Frame-Height: \(self.capturer.captureHeight)\r\nX-Frame-Seq: \(seq)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                     var resp = Data(hdr.utf8)
                     resp.append(jpg)
                     conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
+                } else {
+                    let hdr = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nX-Frame-Seq: \(seq)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
                 }
             } else {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(self.htmlData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
@@ -98,7 +110,19 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
     }
 
-    public func connect(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int, mode: String = "screen") {
+    public func prewarm(baseUrl: String, fallbackUrls: [String] = [], apiKey: String) {
+        let cfg: [String: Any] = [
+            "baseUrl": baseUrl,
+            "fallbackUrls": fallbackUrls,
+            "apiKey": apiKey
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: cfg),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            webView.evaluateJavaScript("window.heydivePrewarm && window.heydivePrewarm(\(jsonStr))", completionHandler: nil)
+        }
+    }
+
+    public func connect(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, enableMic: Bool, muted: Bool, effort: String = "low", width: Int, height: Int, mode: String = "screen", voice: String = "marin") {
         let cfg: [String: Any] = [
             "baseUrl": baseUrl,
             "fallbackUrls": fallbackUrls,
@@ -108,12 +132,30 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             "effort": effort,
             "width": width,
             "height": height,
-            "mode": mode
+            "mode": mode,
+            "voice": voice
         ]
         if let data = try? JSONSerialization.data(withJSONObject: cfg),
            let jsonStr = String(data: data, encoding: .utf8) {
             webView.evaluateJavaScript("window.heydiveConnect(\(jsonStr))", completionHandler: nil)
         }
+    }
+
+    public func previewVoice(baseUrl: String, fallbackUrls: [String] = [], apiKey: String, voice: String) {
+        let cfg: [String: Any] = [
+            "baseUrl": baseUrl,
+            "fallbackUrls": fallbackUrls,
+            "apiKey": apiKey,
+            "voice": voice
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: cfg),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            webView.evaluateJavaScript("window.heydivePreviewVoice && window.heydivePreviewVoice(\(jsonStr))", completionHandler: nil)
+        }
+    }
+
+    public func stopVoicePreview() {
+        webView.evaluateJavaScript("window.heydiveStopVoicePreview && window.heydiveStopVoicePreview()", completionHandler: nil)
     }
 
     public func setMicMuted(_ muted: Bool) {
@@ -185,6 +227,18 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             onEvent?(.heartbeat(sessionId: sid, deltaSec: delta, totalBilledSec: total, statusCode: code))
         case "ready":
             onEvent?(.ready)
+        case "level":
+            let val = (body["value"] as? NSNumber)?.floatValue ?? 0
+            onEvent?(.audioLevel(val))
+        case "transcript":
+            let role = (body["role"] as? String) ?? "assistant"
+            let text = (body["text"] as? String) ?? ""
+            let isFinal = (body["isFinal"] as? Bool) ?? false
+            onEvent?(.transcript(role: role, text: text, isFinal: isFinal))
+        case "preview_state":
+            let voice = (body["voice"] as? String) ?? ""
+            let playing = (body["playing"] as? Bool) ?? false
+            onEvent?(.voicePreviewState(voice: voice, playing: playing))
         case "disconnected":
             let sid = (body["sessionId"] as? String) ?? ""
             let total = (body["totalBilledSec"] as? NSNumber)?.intValue ?? 0
@@ -206,14 +260,218 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     <!doctype html><html><body>
     <canvas id="c" width="1440" height="900"></canvas>
     <audio id="a" autoplay></audio>
+    <audio id="previewAudio"></audio>
     <script>
     const MAX_DC_BYTES = 64 * 1024;
     const MAX_USER_TEXT_BYTES = 8 * 1024;
     const textEncoder = (typeof TextEncoder !== "undefined") ? new TextEncoder() : null;
     let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null, pumpTimer = null;
-    let activeSessionId = "", activeBaseUrl = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false;
+    let activeSessionId = "", activeBaseUrl = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false, lastFrameSeq = 0;
     let connectSeq = 0, hbFailCount = 0;
+    let meterTimer = null, meterCtx = null, meterMicAnalyser = null, meterRemoteAnalyser = null, meterMicSrc = null, meterRemoteSrc = null;
+    let meterFallbackPeak = 0, transcriptUserBuf = "", transcriptAsstBuf = "";
+    const previewBlobCache = new Map();
+    let activePreviewVoice = "", previewReqSeq = 0;
     const seen = new Set();
+
+    function stopAudioMeter() {
+      if (meterTimer) { clearInterval(meterTimer); meterTimer = null; }
+      try { meterMicSrc && meterMicSrc.disconnect(); } catch {}
+      try { meterRemoteSrc && meterRemoteSrc.disconnect(); } catch {}
+      try { meterMicAnalyser && meterMicAnalyser.disconnect(); } catch {}
+      try { meterRemoteAnalyser && meterRemoteAnalyser.disconnect(); } catch {}
+      meterMicSrc = meterRemoteSrc = meterMicAnalyser = meterRemoteAnalyser = null;
+      if (meterCtx) { try { meterCtx.close(); } catch {} meterCtx = null; }
+      meterFallbackPeak = 0;
+    }
+
+    function ensureMeterCtx() {
+      if (meterCtx) return meterCtx;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        meterCtx = new AC();
+        if (meterCtx.state === "suspended") { meterCtx.resume().catch(() => {}); }
+      } catch {
+        meterCtx = null;
+      }
+      return meterCtx;
+    }
+
+    function attachMeterStream(stream, isRemote) {
+      if (!stream || !stream.getAudioTracks || !stream.getAudioTracks().length) return;
+      const ctx = ensureMeterCtx();
+      if (!ctx) return;
+      try {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.55;
+        const src = ctx.createMediaStreamSource(stream);
+        src.connect(analyser);
+        if (isRemote) {
+          try { meterRemoteSrc && meterRemoteSrc.disconnect(); } catch {}
+          try { meterRemoteAnalyser && meterRemoteAnalyser.disconnect(); } catch {}
+          meterRemoteSrc = src;
+          meterRemoteAnalyser = analyser;
+        } else {
+          try { meterMicSrc && meterMicSrc.disconnect(); } catch {}
+          try { meterMicAnalyser && meterMicAnalyser.disconnect(); } catch {}
+          meterMicSrc = src;
+          meterMicAnalyser = analyser;
+        }
+      } catch {}
+    }
+
+    function analyserLevel(analyser) {
+      if (!analyser) return 0;
+      const buf = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      return Math.min(1, Math.sqrt(sum / buf.length) * 4.2);
+    }
+
+    function startAudioMeter() {
+      if (meterTimer) return;
+      meterTimer = setInterval(() => {
+        const micLvl = micMuted ? 0 : analyserLevel(meterMicAnalyser);
+        const remLvl = analyserLevel(meterRemoteAnalyser);
+        const fbLvl = meterFallbackPeak;
+        meterFallbackPeak *= 0.72;
+        const lvl = Math.max(micLvl, remLvl, fbLvl);
+        post("level", { value: lvl });
+      }, 60);
+    }
+
+    function resetTranscriptBuffers() {
+      transcriptUserBuf = "";
+      transcriptAsstBuf = "";
+    }
+
+    function handleTranscriptMessage(msg) {
+      if (!msg || !msg.type) return;
+      const t = msg.type;
+      if (t === "turn.created") {
+        const role = String((msg.turn && msg.turn.role) || msg.role || "").toLowerCase();
+        if (role === "user") transcriptUserBuf = "";
+        else if (role === "assistant") transcriptAsstBuf = "";
+      } else if (t === "input_transcript.added" || t === "conversation.input_transcript.delta" || t === "conversation.item.input_audio_transcription.delta") {
+        const delta = (msg.item && msg.item.text) || msg.delta || msg.text || "";
+        if (delta) {
+          transcriptUserBuf += delta;
+          post("transcript", { role: "user", text: transcriptUserBuf, isFinal: false });
+        }
+      } else if (t === "conversation.item.input_audio_transcription.completed") {
+        const full = msg.transcript || transcriptUserBuf;
+        if (full) post("transcript", { role: "user", text: full, isFinal: true });
+        transcriptUserBuf = "";
+      } else if (t === "output_transcript.added" || t === "response.audio_transcript.delta" || t === "response.output_audio_transcript.delta") {
+        const delta = (msg.item && msg.item.text) || msg.delta || msg.text || "";
+        if (delta) {
+          transcriptAsstBuf += delta;
+          post("transcript", { role: "assistant", text: transcriptAsstBuf, isFinal: false });
+        }
+      } else if (t === "response.audio_transcript.done" || t === "response.output_audio_transcript.done") {
+        const full = msg.transcript || transcriptAsstBuf;
+        if (full) post("transcript", { role: "assistant", text: full, isFinal: true });
+        transcriptAsstBuf = "";
+      } else if (t === "turn.done") {
+        const role = String((msg.turn && msg.turn.role) || msg.role || "").toLowerCase();
+        const full = (msg.turn && msg.turn.transcript) || msg.transcript || "";
+        if (role === "user") {
+          const text = full || transcriptUserBuf;
+          if (text) post("transcript", { role: "user", text, isFinal: true });
+          transcriptUserBuf = "";
+        } else if (role === "assistant") {
+          const text = full || transcriptAsstBuf;
+          if (text) post("transcript", { role: "assistant", text, isFinal: true });
+          transcriptAsstBuf = "";
+        }
+      }
+    }
+
+    window.heydiveStopVoicePreview = function() {
+      previewReqSeq++;
+      const el = document.getElementById("previewAudio");
+      if (el) {
+        try { el.pause(); el.currentTime = 0; el.src = ""; } catch {}
+      }
+      if (activePreviewVoice) {
+        const oldVoice = activePreviewVoice;
+        activePreviewVoice = "";
+        post("preview_state", { voice: oldVoice, playing: false });
+      }
+    };
+
+    window.heydivePreviewVoice = async function(cfg) {
+      const voice = String((cfg && cfg.voice) || "").trim().toLowerCase();
+      if (!voice) return;
+      if (activePreviewVoice === voice) {
+        window.heydiveStopVoicePreview();
+        return;
+      }
+      window.heydiveStopVoicePreview();
+      const myReq = ++previewReqSeq;
+      activePreviewVoice = voice;
+      post("preview_state", { voice, playing: true });
+
+      const el = document.getElementById("previewAudio");
+      const playUrl = (blobUrl) => {
+        if (myReq !== previewReqSeq || !el) return;
+        el.src = blobUrl;
+        el.onended = () => {
+          if (myReq !== previewReqSeq) return;
+          activePreviewVoice = "";
+          post("preview_state", { voice, playing: false });
+        };
+        el.onerror = () => {
+          if (myReq !== previewReqSeq) return;
+          activePreviewVoice = "";
+          post("preview_state", { voice, playing: false });
+        };
+        const p = el.play();
+        if (p && p.catch) {
+          p.catch(() => {
+            if (myReq !== previewReqSeq) return;
+            activePreviewVoice = "";
+            post("preview_state", { voice, playing: false });
+          });
+        }
+      };
+
+      if (previewBlobCache.has(voice)) {
+        playUrl(previewBlobCache.get(voice));
+        return;
+      }
+      const sigOrder = [];
+      for (const ep of [cfg.baseUrl, ...(cfg.fallbackUrls || [])]) {
+        const clean = String(ep || "").replace(/\\/+$/, "");
+        if (clean && !sigOrder.includes(clean)) sigOrder.push(clean);
+      }
+      for (const cand of sigOrder) {
+        if (myReq !== previewReqSeq) return;
+        try {
+          const resp = await fetchWithTimeout(cand + "/v1/realtime/voices?preview=" + encodeURIComponent(voice), {
+            method: "GET",
+            headers: { "Authorization": "Bearer " + (cfg.apiKey || "") }
+          }, 8000);
+          if (!resp.ok) continue;
+          const blob = await resp.blob();
+          if (myReq !== previewReqSeq) return;
+          const url = URL.createObjectURL(blob);
+          previewBlobCache.set(voice, url);
+          playUrl(url);
+          return;
+        } catch {}
+      }
+      if (myReq === previewReqSeq) {
+        activePreviewVoice = "";
+        post("preview_state", { voice, playing: false });
+      }
+    };
     const canvas = document.getElementById("c");
     const ctx2d = canvas.getContext("2d");
     ctx2d.fillStyle = "#111";
@@ -304,8 +562,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       if (pumpBusy) return;
       pumpBusy = true;
       try {
-        const r = await fetch("/frame.jpg?t=" + Date.now(), { cache: "no-store" });
+        const r = await fetch("/frame.jpg?since=" + lastFrameSeq, { cache: "no-store" });
         if (r.status === 200) {
+          const seq = parseInt(r.headers.get("x-frame-seq") || "0", 10);
+          if (seq > 0) lastFrameSeq = seq;
           const w = parseInt(r.headers.get("x-frame-width") || "0", 10);
           const h = parseInt(r.headers.get("x-frame-height") || "0", 10);
           if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
@@ -320,19 +580,210 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       pumpBusy = false;
     }
 
-    async function waitIce(peer, ms = 2500) {
+    async function waitIce(peer, ms = 600) {
       if (peer.iceGatheringState === "complete") return;
       await new Promise(res => {
-        const t = setTimeout(res, ms);
+        let done = false, firstCandTimer = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          if (firstCandTimer) clearTimeout(firstCandTimer);
+          res();
+        };
+        const t = setTimeout(finish, ms);
+        peer.addEventListener("icecandidate", (ev) => {
+          if (!ev.candidate) { finish(); return; }
+          if (!firstCandTimer) firstCandTimer = setTimeout(finish, 80);
+        });
         peer.addEventListener("icegatheringstatechange", () => {
-          if (peer.iceGatheringState === "complete") { clearTimeout(t); res(); }
+          if (peer.iceGatheringState === "complete") finish();
         });
       });
     }
 
     let activeSessionMode = { value: "screen" };
-    let voiceWs = null, voiceAudioCtx = null, voiceProcNode = null, voiceSourceNode = null, voiceNextPlayTime = 0;
-    const voiceActiveSources = new Set();
+    let activeVoiceTransport = "ws"; // "webrtc" | "ws"
+    let voiceWs = null, voiceAudioCtx = null, voiceProcNode = null, voiceSourceNode = null;
+    let voiceWorkletNode = null, voiceWorkletUrl = null, voiceSinkGain = null;
+    let earconCtx = null;
+    const VOICE_DEFAULT_INSTRUCTIONS = "You are a helpful, responsive real-time voice assistant. Reply directly, naturally, and concisely in the user's language (Chinese when spoken to in Chinese) without filler.";
+
+    function ensureEarconCtx() {
+      try {
+        if (!earconCtx || earconCtx.state === "closed") {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return null;
+          earconCtx = new AC();
+        }
+        if (earconCtx.state === "suspended") earconCtx.resume().catch(() => {});
+        return earconCtx;
+      } catch {
+        return null;
+      }
+    }
+
+    function playTone(ctx, startOffset, freqStart, freqEnd, durationSec, peakGain) {
+      const t0 = ctx.currentTime + startOffset;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freqStart, t0);
+      if (freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(freqEnd, t0 + durationSec);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(peakGain, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + durationSec);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + durationSec + 0.02);
+    }
+
+    function playEarcon(kind) {
+      const ctx = ensureEarconCtx();
+      if (!ctx) return;
+      try {
+        if (kind === "start") {
+          playTone(ctx, 0, 380, 460, 0.045, 0.06);
+        } else if (kind === "ready") {
+          // 官方风格温暖清脆双音上行提示（C5 -> G5）
+          playTone(ctx, 0, 523.25, 523.25, 0.065, 0.10);
+          playTone(ctx, 0.07, 783.99, 783.99, 0.11, 0.10);
+        } else if (kind === "hangup") {
+          playTone(ctx, 0, 523.25, 349.23, 0.085, 0.07);
+        }
+      } catch {}
+    }
+
+    window.heydivePrewarm = function(cfg) {
+      ensureEarconCtx();
+      const apiKey = (cfg && cfg.apiKey) || "";
+      if (!apiKey) return;
+      const order = [];
+      for (const ep of [cfg.baseUrl, ...((cfg && cfg.fallbackUrls) || [])]) {
+        const clean = String(ep || "").replace(/\\/+$/, "");
+        if (clean && !order.includes(clean)) order.push(clean);
+      }
+      if (!order.length) return;
+      fetchWithTimeout(order[0] + "/v1/skydive/ice-servers", {
+        headers: { "Authorization": "Bearer " + apiKey }
+      }, 3000).catch(() => {});
+    };
+
+    async function waitFirstCandidateOrTimeout(peer, ms = 30) {
+      if (peer.iceGatheringState === "complete") return;
+      const hasCand = (sdp) => typeof sdp === "string" && sdp.includes("\\na=candidate:");
+      if (peer.localDescription && hasCand(peer.localDescription.sdp)) return;
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(finish, ms);
+        peer.addEventListener("icecandidate", (ev) => {
+          if (ev && (ev.candidate || ev.candidate === null)) finish();
+        });
+        peer.addEventListener("icegatheringstatechange", () => {
+          if (peer.iceGatheringState === "complete") finish();
+        });
+      });
+    }
+    const VOICE_RATE = 24000;
+    const VOICE_RING_CAP = VOICE_RATE * 10;
+    const VOICE_PREBUF_SAMPLES = 2400; // 100ms 低延迟起播缓冲
+    const VOICE_MAX_LATENCY_SAMPLES = 8640; // 360ms 最大水位追赶上限
+    const VOICE_TRIM_TARGET_SAMPLES = 3600; // 裁剪回 150ms
+    const VOICE_FADE_SAMPLES = 64;
+
+    // 兜底 ScriptProcessor 使用的同构环形缓冲状态
+    let fbRing = new Float32Array(VOICE_RING_CAP);
+    let fbWrite = 0, fbRead = 0, fbCount = 0;
+    let fbPrebuf = true, fbFlushed = false, fbReadFrac = 0;
+    let fbFadeIn = 0, fbFadeOutLeft = 0, fbLastSample = 0;
+
+    function resetFallbackRing() {
+      fbWrite = 0;
+      fbRead = 0;
+      fbCount = 0;
+      fbPrebuf = true;
+      fbFlushed = false;
+      fbReadFrac = 0;
+      fbFadeIn = 0;
+      fbFadeOutLeft = 0;
+      fbLastSample = 0;
+    }
+
+    function fbPushSamples(samples) {
+      for (let i = 0; i < samples.length; i++) {
+        if (fbCount >= VOICE_RING_CAP) {
+          fbRead = (fbRead + 1) % VOICE_RING_CAP;
+          fbCount--;
+        }
+        fbRing[fbWrite] = samples[i];
+        fbWrite = (fbWrite + 1) % VOICE_RING_CAP;
+        fbCount++;
+      }
+      if (fbCount > VOICE_MAX_LATENCY_SAMPLES) {
+        const drop = fbCount - VOICE_TRIM_TARGET_SAMPLES;
+        fbRead = (fbRead + drop) % VOICE_RING_CAP;
+        fbCount -= drop;
+        fbFadeIn = 0;
+      }
+    }
+
+    function fbPullOutput(out, outRate) {
+      const step = VOICE_RATE / outRate;
+      for (let i = 0; i < out.length; i++) {
+        if (fbFadeOutLeft > 0) {
+          const g = fbFadeOutLeft / VOICE_FADE_SAMPLES;
+          out[i] = fbLastSample * g;
+          fbFadeOutLeft--;
+          continue;
+        }
+        if (fbPrebuf) {
+          if (fbCount >= VOICE_PREBUF_SAMPLES || (fbFlushed && fbCount > 0)) {
+            fbPrebuf = false;
+            fbFadeIn = 0;
+          } else {
+            out[i] = 0;
+            continue;
+          }
+        }
+        if (fbCount <= 0) {
+          if (!fbFlushed && Math.abs(fbLastSample) > 1e-5) {
+            fbFadeOutLeft = VOICE_FADE_SAMPLES;
+          }
+          fbPrebuf = true;
+          fbFlushed = false;
+          fbReadFrac = 0;
+          out[i] = 0;
+          continue;
+        }
+        const s0 = fbRing[fbRead];
+        const nextIdx = fbCount > 1 ? (fbRead + 1) % VOICE_RING_CAP : fbRead;
+        const s1 = fbRing[nextIdx];
+        let val = s0 + (s1 - s0) * fbReadFrac;
+        if (fbFadeIn < VOICE_FADE_SAMPLES) {
+          val *= fbFadeIn / VOICE_FADE_SAMPLES;
+          fbFadeIn++;
+        }
+        fbLastSample = val;
+        out[i] = val;
+        fbReadFrac += step;
+        const adv = Math.floor(fbReadFrac);
+        if (adv > 0) {
+          fbReadFrac -= adv;
+          const actual = Math.min(adv, fbCount);
+          fbRead = (fbRead + actual) % VOICE_RING_CAP;
+          fbCount -= actual;
+        }
+      }
+    }
 
     function float32ToPCM16Base64(float32) {
       const buf = new ArrayBuffer(float32.length * 2);
@@ -349,61 +800,367 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       return btoa(bin);
     }
 
-    function playPCM16Base64(b64) {
-      if (!b64 || !voiceAudioCtx) return;
+    function decodePCM16Base64ToFloat32(b64) {
+      if (!b64) return null;
       const bin = atob(b64);
       const len = Math.floor(bin.length / 2);
-      if (len <= 0) return;
+      if (len <= 0) return null;
       const out = new Float32Array(len);
       for (let i = 0; i < len; i++) {
         let v = (bin.charCodeAt(i * 2 + 1) << 8) | bin.charCodeAt(i * 2);
         if (v >= 0x8000) v -= 0x10000;
         out[i] = v / 32768;
       }
-      const buf = voiceAudioCtx.createBuffer(1, len, 24000);
-      buf.getChannelData(0).set(out);
-      const src = voiceAudioCtx.createBufferSource();
-      src.buffer = buf;
-      src.connect(voiceAudioCtx.destination);
-      const startAt = Math.max(voiceAudioCtx.currentTime + 0.02, voiceNextPlayTime);
-      src.start(startAt);
-      voiceNextPlayTime = startAt + buf.duration;
-      voiceActiveSources.add(src);
-      src.onended = () => voiceActiveSources.delete(src);
+      return out;
+    }
+
+    function playPCM16Base64(b64) {
+      const samples = decodePCM16Base64ToFloat32(b64);
+      if (!samples || !voiceAudioCtx) return;
+      if (voiceWorkletNode) {
+        voiceWorkletNode.port.postMessage({ kind: "push", samples }, [samples.buffer]);
+      } else {
+        fbPushSamples(samples);
+      }
+    }
+
+    function flushVoicePlayback() {
+      if (voiceWorkletNode) {
+        try { voiceWorkletNode.port.postMessage({ kind: "flush" }); } catch {}
+      } else {
+        fbFlushed = true;
+      }
     }
 
     function clearVoicePlayback() {
-      voiceActiveSources.forEach(src => { try { src.stop(); } catch {} });
-      voiceActiveSources.clear();
-      voiceNextPlayTime = voiceAudioCtx ? voiceAudioCtx.currentTime : 0;
+      if (voiceWorkletNode) {
+        try { voiceWorkletNode.port.postMessage({ kind: "clear" }); } catch {}
+      }
+      if (fbCount > 0) {
+        fbFadeOutLeft = VOICE_FADE_SAMPLES;
+      }
+      fbWrite = 0;
+      fbRead = 0;
+      fbCount = 0;
+      fbPrebuf = true;
+      fbFlushed = false;
+      fbReadFrac = 0;
+    }
+
+    function isFatalVoiceErrorCode(code) {
+      const c = String(code || "").toLowerCase();
+      return c === "insufficient_quota"
+        || c === "quota_exceeded"
+        || c === "insufficient_user_quota"
+        || c === "invalid_api_key"
+        || c === "model_not_allowed"
+        || c === "realtime_calls_disabled"
+        || c === "upstream_connect_failed"
+        || c === "upstream_transport";
+    }
+
+    function downsampleAverage24k(raw, inRate) {
+      if (inRate === 24000) return raw;
+      const ratio = inRate / 24000;
+      const outLen = Math.max(1, Math.floor(raw.length / ratio));
+      const dst = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(raw.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j++) sum += raw[j];
+        dst[i] = sum / (end - start);
+      }
+      return dst;
     }
 
     function cleanupVoiceMode() {
-      clearVoicePlayback();
-      if (voiceProcNode) { try { voiceProcNode.disconnect(); } catch {} voiceProcNode.onaudioprocess = null; voiceProcNode = null; }
-      if (voiceSourceNode) { try { voiceSourceNode.disconnect(); } catch {} voiceSourceNode = null; }
-      if (voiceWs) { try { voiceWs.close(); } catch {} voiceWs = null; }
-      if (voiceAudioCtx) { try { voiceAudioCtx.close(); } catch {} voiceAudioCtx = null; }
+      stopAudioMeter();
+      resetTranscriptBuffers();
+      try { clearVoicePlayback(); } catch {}
+      try { resetFallbackRing(); } catch {}
+      try {
+        const audioEl = document.getElementById("a");
+        if (audioEl) audioEl.srcObject = null;
+      } catch {}
+      if (voiceWorkletNode) {
+        try { voiceWorkletNode.disconnect(); } catch {}
+        try { voiceWorkletNode.port.onmessage = null; } catch {}
+        voiceWorkletNode = null;
+      }
+      if (voiceProcNode) {
+        try { voiceProcNode.disconnect(); } catch {}
+        try { voiceProcNode.onaudioprocess = null; } catch {}
+        voiceProcNode = null;
+      }
+      if (voiceSourceNode) {
+        try { voiceSourceNode.disconnect(); } catch {}
+        voiceSourceNode = null;
+      }
+      if (voiceSinkGain) {
+        try { voiceSinkGain.disconnect(); } catch {}
+        voiceSinkGain = null;
+      }
+      if (voiceWorkletUrl) {
+        try { URL.revokeObjectURL(voiceWorkletUrl); } catch {}
+        voiceWorkletUrl = null;
+      }
+      if (voiceWs) {
+        try { voiceWs.onclose = null; } catch {}
+        try { voiceWs.onmessage = null; } catch {}
+        try { voiceWs.close(); } catch {}
+        voiceWs = null;
+      }
+      if (voiceAudioCtx) {
+        try { voiceAudioCtx.close(); } catch {}
+        voiceAudioCtx = null;
+      }
     }
 
     function toWsBase(ep) {
       return String(ep || "").replace(/\\/+$/, "").replace(/^https:\\/\\//i, "wss://").replace(/^http:\\/\\//i, "ws://");
     }
 
+    async function hangupVoiceCall(base, callId, apiKey) {
+      const cleanBase = String(base || "").replace(/\\/+$/, "");
+      if (!callId || !cleanBase) return;
+      try {
+        await fetchWithTimeout(cleanBase + "/v1/realtime/calls/" + encodeURIComponent(callId) + "/hangup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + apiKey },
+          body: "{}",
+          keepalive: true
+        }, 2200);
+      } catch {}
+    }
+
+    function extractCallIdFromHeadersAndBody(resp, parsedJson) {
+      if (parsedJson && typeof parsedJson.call_id === "string" && parsedJson.call_id.trim()) {
+        return parsedJson.call_id.trim();
+      }
+      const hdrCid = (resp && resp.headers && resp.headers.get("x-kin-realtime-call-id")) || "";
+      if (hdrCid.trim()) return hdrCid.trim();
+      const loc = (resp && resp.headers && resp.headers.get("location")) || "";
+      if (loc.trim()) {
+        const clean = loc.split("?")[0].replace(/\\/+$/, "");
+        const parts = clean.split("/");
+        if (parts.length && parts[parts.length - 1]) return parts[parts.length - 1].trim();
+      }
+      return "";
+    }
+
+    async function tryConnectVoiceWebRTC(cfg, mySeq, sigOrder, micPromise) {
+      for (const cand of sigOrder) {
+        if (isStale(mySeq)) return false;
+        let localPc = null, sbWs = null, callId = "";
+        try {
+          // 第 0ms 立即建 RTCPeerConnection + sendrecv 音轨，与后台 getUserMedia 并行！
+          localPc = new RTCPeerConnection({ iceServers: [] });
+          localPc.ontrack = (e) => {
+            if (isStale(mySeq)) return;
+            if (e.track.kind === "audio") {
+              const stream = e.streams[0] || new MediaStream([e.track]);
+              const audioEl = document.getElementById("a");
+              if (audioEl) {
+                audioEl.srcObject = stream;
+                try { audioEl.play && audioEl.play().catch(() => {}); } catch {}
+              }
+              attachMeterStream(stream, true);
+              startAudioMeter();
+            }
+          };
+          const audioTransceiver = localPc.addTransceiver("audio", { direction: "sendrecv" });
+          micPromise.then((stream) => {
+            if (isStale(mySeq) || !stream) return;
+            attachMeterStream(stream, false);
+            startAudioMeter();
+            const track = stream.getAudioTracks && stream.getAudioTracks()[0];
+            if (track) {
+              track.enabled = !micMuted;
+              audioTransceiver.sender.replaceTrack(track).catch(() => {});
+            }
+          }).catch(() => {});
+
+          const offer = await localPc.createOffer();
+          if (isStale(mySeq)) { try { localPc.close(); } catch {} return false; }
+          await localPc.setLocalDescription(offer);
+          await waitFirstCandidateOrTimeout(localPc, 30);
+          if (isStale(mySeq)) { try { localPc.close(); } catch {} return false; }
+
+          const voiceName = String(cfg.voice || "marin").trim().toLowerCase() || "marin";
+          const resp = await fetchWithTimeout(cand + "/v1/realtime/calls?model=gpt-realtime", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + cfg.apiKey,
+              "X-Heyroute-Media-Relay": "1",
+              "X-Heyroute-Realtime-Voice": voiceName
+            },
+            body: JSON.stringify({
+              sdp: localPc.localDescription.sdp,
+              session: {
+                instructions: VOICE_DEFAULT_INSTRUCTIONS,
+                delegation: { type: "client" }
+              }
+            })
+          }, 8000);
+          if (!resp.ok) {
+            try { localPc.close(); } catch {}
+            continue;
+          }
+          const rawTxt = await resp.text();
+          let answerSdp = "", parsed = null;
+          if (rawTxt.trim().startsWith("{")) {
+            try { parsed = JSON.parse(rawTxt); } catch {}
+            if (parsed) answerSdp = parsed.sdp || (parsed.transport && parsed.transport.sdp) || "";
+          } else if (rawTxt.trim().startsWith("v=0")) {
+            answerSdp = rawTxt;
+          }
+          callId = extractCallIdFromHeadersAndBody(resp, parsed);
+          if (!answerSdp || !callId) {
+            if (callId) hangupVoiceCall(cand, callId, cfg.apiKey);
+            try { localPc.close(); } catch {}
+            continue;
+          }
+
+          // 同一毫秒并行建 Sideband WS + setRemoteDescription（不等串行）
+          const sbUrl = toWsBase(cand) + "/v1/realtime?intent=quicksilver&call_id=" + encodeURIComponent(callId);
+          sbWs = new WebSocket(sbUrl, ["realtime", "openai-insecure-api-key." + cfg.apiKey]);
+          const wsOpenPromise = new Promise((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error("sideband_timeout")), 4000);
+            sbWs.onopen = () => { clearTimeout(t); resolve(); };
+            sbWs.onerror = () => { clearTimeout(t); reject(new Error("sideband_error")); };
+          });
+          const sdpPromise = localPc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+          const dtlsReadyPromise = new Promise((resolve, reject) => {
+            let settled = false, dtlsFallbackTimer = null;
+            const finish = (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(t);
+              if (dtlsFallbackTimer) clearTimeout(dtlsFallbackTimer);
+              err ? reject(err) : resolve();
+            };
+            const check = () => {
+              const cs = localPc.connectionState;
+              if (cs === "connected") { finish(null); return; }
+              if (cs === "failed" || cs === "closed") { finish(new Error("pc_" + cs)); return; }
+              const ice = localPc.iceConnectionState;
+              if (ice === "failed" || ice === "closed") { finish(new Error("ice_" + ice)); return; }
+              if ((ice === "connected" || ice === "completed") && typeof cs === "undefined" && !dtlsFallbackTimer) {
+                dtlsFallbackTimer = setTimeout(() => finish(null), 220);
+              }
+            };
+            const t = setTimeout(() => finish(new Error("dtls_timeout")), 4500);
+            localPc.addEventListener("connectionstatechange", check);
+            localPc.addEventListener("iceconnectionstatechange", check);
+            check();
+          });
+
+          await Promise.all([wsOpenPromise, sdpPromise, dtlsReadyPromise, micPromise]);
+          if (isStale(mySeq)) {
+            try { sbWs.close(); } catch {}
+            hangupVoiceCall(cand, callId, cfg.apiKey);
+            try { localPc.close(); } catch {}
+            return false;
+          }
+
+          pc = localPc;
+          voiceWs = sbWs;
+          activeSessionId = callId;
+          activeBaseUrl = cand;
+          activeVoiceTransport = "webrtc";
+          localPc.oniceconnectionstatechange = () => {
+            if (isStale(mySeq)) return;
+            post("ice", { state: localPc.iceConnectionState });
+            if (localPc.iceConnectionState === "failed") {
+              post("error", { message: "语音媒体连接中断" });
+              window.heydiveDisconnect(cand, cfg.apiKey, false);
+            }
+          };
+          sbWs.onmessage = (ev) => {
+            if (isStale(mySeq)) return;
+            let msg = null;
+            try { msg = JSON.parse(ev.data); } catch { return; }
+            if (!msg || !msg.type) return;
+            handleTranscriptMessage(msg);
+            if (msg.type === "error") {
+              const code = (msg.error && msg.error.code) || "";
+              if (!isFatalVoiceErrorCode(code)) return;
+              const em = (msg.error && (msg.error.message || msg.error.code)) || "语音会话异常";
+              post("error", { message: em });
+              window.heydiveDisconnect(cand, cfg.apiKey, false);
+            }
+          };
+          sbWs.onclose = () => {
+            if (isStale(mySeq)) return;
+            window.heydiveDisconnect(cand, cfg.apiKey, false);
+          };
+
+          playEarcon("ready");
+          post("session_meta", { sessionId: activeSessionId, heartbeatSec: 10, initialBilledSec: 10 });
+          post("ice", { state: localPc.iceConnectionState });
+          post("dc_open");
+          post("ready");
+          return true;
+        } catch {
+          try { sbWs && sbWs.close(); } catch {}
+          if (callId) hangupVoiceCall(cand, callId, cfg.apiKey);
+          try { localPc && localPc.close(); } catch {}
+        }
+      }
+      return false;
+    }
+
     async function connectVoiceMode(cfg, mySeq) {
       activeSessionMode.value = "voice";
+      activeVoiceTransport = "ws";
       micMuted = !!cfg.muted;
+      playEarcon("start");
       const sigOrder = [];
       for (const ep of [cfg.baseUrl, ...(cfg.fallbackUrls || [])]) {
         const clean = String(ep || "").replace(/\\/+$/, "");
         if (clean && !sigOrder.includes(clean)) sigOrder.push(clean);
       }
+
+      // 麦克风采集与信令握手并行启动，绝不串行阻塞
+      const micPromise = (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+        ? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+            .then((stream) => {
+              if (isStale(mySeq)) {
+                stream.getTracks().forEach(t => t.stop());
+                return null;
+              }
+              stream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
+              micStream = stream;
+              post("mic_status", { available: true, reason: "ok" });
+              return stream;
+            })
+            .catch(() => {
+              post("mic_status", { available: false, reason: "denied" });
+              return null;
+            })
+        : Promise.resolve(null);
+
+      post("status", { text: "连接中" });
+      const webrtcOk = await tryConnectVoiceWebRTC(cfg, mySeq, sigOrder, micPromise);
+      if (webrtcOk || isStale(mySeq)) return;
+
+      const localMicStream = await micPromise;
+      if (isStale(mySeq)) return;
+      post("status", { text: "换线中" });
+      await connectVoiceWSFallback(cfg, mySeq, sigOrder, localMicStream);
+    }
+
+    async function connectVoiceWSFallback(cfg, mySeq, sigOrder, existingMicStream) {
+      activeVoiceTransport = "ws";
       let openedWs = null, chosenBase = "", lastErr = "所有语音线路均不可达";
       const subprotocols = ["realtime", "openai-insecure-api-key." + cfg.apiKey, "openai-beta.realtime-v1"];
+      const voiceName = String(cfg.voice || "marin").trim().toLowerCase() || "marin";
       for (const cand of sigOrder) {
         if (isStale(mySeq)) return;
         try {
-          const wsUrl = toWsBase(cand) + "/v1/realtime?model=gpt-realtime";
+          const wsUrl = toWsBase(cand) + "/v1/realtime?model=gpt-realtime&voice=" + encodeURIComponent(voiceName);
           const ws = new WebSocket(wsUrl, subprotocols);
           await new Promise((resolve, reject) => {
             const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("connect_timeout")); }, 8000);
@@ -423,32 +1180,189 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       activeBaseUrl = chosenBase;
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      voiceAudioCtx = new AudioCtx({ sampleRate: 24000 });
+      voiceAudioCtx = new AudioCtx(); // 使用系统硬件原生采样率，避免 WebKit 跨采样率卡顿
       if (voiceAudioCtx.state === "suspended") { try { await voiceAudioCtx.resume(); } catch {} }
-      if (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      resetFallbackRing();
+      let micReady = false;
+      if (existingMicStream && existingMicStream.getAudioTracks().length) {
+        voiceSourceNode = voiceAudioCtx.createMediaStreamSource(existingMicStream);
+        attachMeterStream(existingMicStream, false);
+        startAudioMeter();
+        micReady = true;
+      }
+
+      let usedWorklet = false;
+      if (voiceAudioCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
         try {
-          micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-          micStream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
-          voiceSourceNode = voiceAudioCtx.createMediaStreamSource(micStream);
-          voiceProcNode = voiceAudioCtx.createScriptProcessor(2048, 1, 1);
-          voiceProcNode.onaudioprocess = ev => {
-            if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN || micMuted) return;
-            const raw = ev.inputBuffer.getChannelData(0);
-            const ratio = voiceAudioCtx.sampleRate / 24000;
-            const out = ratio === 1 ? raw : (() => {
-              const n = Math.max(1, Math.floor(raw.length / ratio));
-              const dst = new Float32Array(n);
-              for (let i = 0; i < n; i++) dst[i] = raw[Math.min(raw.length - 1, Math.floor(i * ratio))];
-              return dst;
-            })();
-            voiceWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: float32ToPCM16Base64(out) }));
+          const workletCode = `
+            class HeyDiveVoiceDuplexProcessor extends AudioWorkletProcessor {
+              constructor() {
+                super();
+                this.inRate = sampleRate;
+                this.ratio = this.inRate / 24000;
+                this.step = 24000 / this.inRate;
+                this.frac = 0;
+                this.micAcc = [];
+                this.cap = 24000 * 10;
+                this.ring = new Float32Array(this.cap);
+                this.wIdx = 0;
+                this.rIdx = 0;
+                this.count = 0;
+                this.prebufSamples = 2400;
+                this.maxLatency = 8640;
+                this.trimTarget = 3600;
+                this.fadeLen = 64;
+                this.prebuf = true;
+                this.flushed = false;
+                this.rFrac = 0;
+                this.fadeIn = 0;
+                this.fadeOutLeft = 0;
+                this.lastSample = 0;
+                this.port.onmessage = (ev) => {
+                  const m = ev.data;
+                  if (!m) return;
+                  if (m.kind === "push" && m.samples) {
+                    const s = m.samples;
+                    for (let i = 0; i < s.length; i++) {
+                      if (this.count >= this.cap) {
+                        this.rIdx = (this.rIdx + 1) % this.cap;
+                        this.count--;
+                      }
+                      this.ring[this.wIdx] = s[i];
+                      this.wIdx = (this.wIdx + 1) % this.cap;
+                      this.count++;
+                    }
+                    if (this.count > this.maxLatency) {
+                      const drop = this.count - this.trimTarget;
+                      this.rIdx = (this.rIdx + drop) % this.cap;
+                      this.count -= drop;
+                      this.fadeIn = 0;
+                    }
+                  } else if (m.kind === "flush") {
+                    this.flushed = true;
+                  } else if (m.kind === "clear") {
+                    if (this.count > 0) this.fadeOutLeft = this.fadeLen;
+                    this.wIdx = 0;
+                    this.rIdx = 0;
+                    this.count = 0;
+                    this.prebuf = true;
+                    this.flushed = false;
+                    this.rFrac = 0;
+                  }
+                };
+              }
+              process(inputs, outputs) {
+                const inCh = inputs[0] && inputs[0][0];
+                if (inCh && inCh.length) {
+                  while (this.frac < inCh.length) {
+                    const s = Math.floor(this.frac);
+                    const e = Math.min(inCh.length, Math.max(s + 1, Math.floor(this.frac + this.ratio)));
+                    let sum = 0;
+                    for (let j = s; j < e; j++) sum += inCh[j];
+                    this.micAcc.push(sum / (e - s));
+                    this.frac += this.ratio;
+                  }
+                  this.frac -= inCh.length;
+                  while (this.micAcc.length >= 480) {
+                    const frame = new Float32Array(this.micAcc.splice(0, 480));
+                    this.port.postMessage({ kind: "mic", samples: frame }, [frame.buffer]);
+                  }
+                }
+                const outCh = outputs[0] && outputs[0][0];
+                if (outCh && outCh.length) {
+                  for (let i = 0; i < outCh.length; i++) {
+                    if (this.fadeOutLeft > 0) {
+                      outCh[i] = this.lastSample * (this.fadeOutLeft / this.fadeLen);
+                      this.fadeOutLeft--;
+                      continue;
+                    }
+                    if (this.prebuf) {
+                      if (this.count >= this.prebufSamples || (this.flushed && this.count > 0)) {
+                        this.prebuf = false;
+                        this.fadeIn = 0;
+                      } else {
+                        outCh[i] = 0;
+                        continue;
+                      }
+                    }
+                    if (this.count <= 0) {
+                      if (!this.flushed) {
+                        if (Math.abs(this.lastSample) > 1e-5) this.fadeOutLeft = this.fadeLen;
+                        this.port.postMessage({ kind: "underrun" });
+                      }
+                      this.prebuf = true;
+                      this.flushed = false;
+                      this.rFrac = 0;
+                      outCh[i] = 0;
+                      continue;
+                    }
+                    const s0 = this.ring[this.rIdx];
+                    const nextIdx = this.count > 1 ? (this.rIdx + 1) % this.cap : this.rIdx;
+                    const s1 = this.ring[nextIdx];
+                    let val = s0 + (s1 - s0) * this.rFrac;
+                    if (this.fadeIn < this.fadeLen) {
+                      val *= this.fadeIn / this.fadeLen;
+                      this.fadeIn++;
+                    }
+                    this.lastSample = val;
+                    outCh[i] = val;
+                    this.rFrac += this.step;
+                    const adv = Math.floor(this.rFrac);
+                    if (adv > 0) {
+                      this.rFrac -= adv;
+                      const actual = Math.min(adv, this.count);
+                      this.rIdx = (this.rIdx + actual) % this.cap;
+                      this.count -= actual;
+                    }
+                  }
+                }
+                return true;
+              }
+            }
+            registerProcessor("heydive-voice-duplex", HeyDiveVoiceDuplexProcessor);
+          `;
+          const blob = new Blob([workletCode], { type: "application/javascript" });
+          voiceWorkletUrl = URL.createObjectURL(blob);
+          await voiceAudioCtx.audioWorklet.addModule(voiceWorkletUrl);
+          voiceWorkletNode = new AudioWorkletNode(voiceAudioCtx, "heydive-voice-duplex", {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [1]
+          });
+          voiceWorkletNode.port.onmessage = ev => {
+            const m = ev.data;
+            if (!m) return;
+            if (m.kind === "mic" && m.samples) {
+              if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN || micMuted) return;
+              voiceWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: float32ToPCM16Base64(m.samples) }));
+            }
           };
+          if (micReady && voiceSourceNode) {
+            voiceSourceNode.connect(voiceWorkletNode);
+          }
+          voiceWorkletNode.connect(voiceAudioCtx.destination);
+          usedWorklet = true;
+        } catch {}
+      }
+      if (!usedWorklet) {
+        voiceProcNode = voiceAudioCtx.createScriptProcessor(1024, 1, 1);
+        let fallbackAcc = [];
+        voiceProcNode.onaudioprocess = ev => {
+          if (micReady && voiceWs && voiceWs.readyState === WebSocket.OPEN && !micMuted) {
+            const down = downsampleAverage24k(ev.inputBuffer.getChannelData(0), voiceAudioCtx.sampleRate);
+            for (let i = 0; i < down.length; i++) fallbackAcc.push(down[i]);
+            while (fallbackAcc.length >= 480) {
+              const frame = new Float32Array(fallbackAcc.splice(0, 480));
+              voiceWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: float32ToPCM16Base64(frame) }));
+            }
+          }
+          const out = ev.outputBuffer.getChannelData(0);
+          fbPullOutput(out, voiceAudioCtx.sampleRate);
+        };
+        if (micReady && voiceSourceNode) {
           voiceSourceNode.connect(voiceProcNode);
-          voiceProcNode.connect(voiceAudioCtx.destination);
-          post("mic_status", { available: true, reason: "ok" });
-        } catch {
-          post("mic_status", { available: false, reason: "denied" });
         }
+        voiceProcNode.connect(voiceAudioCtx.destination);
       }
 
       openedWs.onmessage = ev => {
@@ -456,16 +1370,24 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         let msg = null;
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (!msg || !msg.type) return;
+        handleTranscriptMessage(msg);
         if (msg.type === "session.created") {
           activeSessionId = (msg.session && msg.session.id) || "";
+          playEarcon("ready");
           post("session_meta", { sessionId: activeSessionId, heartbeatSec: 10, initialBilledSec: 10 });
           post("dc_open");
           post("ready");
         } else if (msg.type === "response.audio.delta" || msg.type === "response.output_audio.delta") {
+          meterFallbackPeak = Math.max(meterFallbackPeak, 0.52);
+          startAudioMeter();
           playPCM16Base64(msg.delta || msg.audio);
+        } else if (msg.type === "response.audio.done" || msg.type === "response.output_audio.done") {
+          flushVoicePlayback();
         } else if (msg.type === "input_audio_buffer.speech_started") {
           clearVoicePlayback();
         } else if (msg.type === "error") {
+          const code = (msg.error && msg.error.code) || "";
+          if (!isFatalVoiceErrorCode(code)) return;
           const em = (msg.error && (msg.error.message || msg.error.code)) || "语音会话异常";
           post("error", { message: em });
           window.heydiveDisconnect(chosenBase, cfg.apiKey, true);
@@ -477,16 +1399,17 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       };
       openedWs.send(JSON.stringify({
         type: "session.update",
-        session: { input_audio_format: "pcm16", output_audio_format: "pcm16" }
+        session: { voice: voiceName, input_audio_format: "pcm16", output_audio_format: "pcm16" }
       }));
     }
 
     window.heydiveDisconnect = async function(baseUrl, apiKey, skipHangup = false) {
-      connectSeq++;
+      const disconnectSeq = ++connectSeq;
       if (pumpTimer) { clearInterval(pumpTimer); pumpTimer = null; }
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
       hbFailCount = 0;
       const wasVoice = activeSessionMode.value === "voice";
+      const wasVoiceWebRTC = wasVoice && activeVoiceTransport === "webrtc";
       cleanupVoiceMode();
       const sid = activeSessionId;
       const hangupBase = (activeBaseUrl || baseUrl || "").replace(/\\/+$/, "");
@@ -495,15 +1418,23 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       activeBaseUrl = "";
       lastTotalBilledSec = 0;
       activeSessionMode.value = "screen";
+      activeVoiceTransport = "ws";
       const oldPc = pc, oldDc = dc, oldCanvas = canvasStream, oldMic = micStream;
       pc = dc = canvasStream = micStream = null;
       seen.clear();
       cleanupLocalMedia(oldPc, oldDc, oldCanvas, oldMic);
-      if (!wasVoice && sid && hangupBase && !skipHangup) {
+      if (wasVoice && !skipHangup) {
+        playEarcon("hangup");
+      }
+      if (wasVoiceWebRTC && sid && hangupBase && !skipHangup) {
+        await hangupVoiceCall(hangupBase, sid, apiKey);
+      } else if (!wasVoice && sid && hangupBase && !skipHangup) {
         const settled = await hangupSession(hangupBase, sid, apiKey);
         if (typeof settled === "number") finalTotal = settled;
       }
-      post("disconnected", { sessionId: sid, totalBilledSec: finalTotal });
+      if (connectSeq === disconnectSeq) {
+        post("disconnected", { sessionId: sid, totalBilledSec: finalTotal });
+      }
     };
 
     function safeDcSend(op, obj) {
@@ -539,6 +1470,15 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         return;
       }
       if (activeSessionMode.value === "voice" && voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+        if (activeVoiceTransport === "webrtc") {
+          const chunk = s.slice(0, 480);
+          voiceWs.send(JSON.stringify({
+            type: "session.context.append",
+            channel: "speakable",
+            content: [{ type: "input_text", text: chunk }]
+          }));
+          return;
+        }
         voiceWs.send(JSON.stringify({
           type: "conversation.item.create",
           item: { type: "message", role: "user", content: [{ type: "input_text", text: s }] }
@@ -561,9 +1501,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         results,
         held_modifiers: heldModifiers || []
       });
+      // Immediately push the freshest desktop frame after executing UI actions so AI stays aligned.
+      pumpFrameOnce();
+      setTimeout(pumpFrameOnce, 55);
     };
 
     window.heydiveConnect = async function(cfg) {
+      try { window.heydiveStopVoicePreview && window.heydiveStopVoicePreview(); } catch {}
       const mySeq = ++connectSeq;
       let localPc = null, localDc = null, localCanvasStream = null, localMicStream = null;
       let acquiredSid = "", chosenBase = "";
@@ -585,16 +1529,17 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
         activeSessionMode.value = "screen";
         micMuted = !!cfg.muted;
-        canvas.width = cfg.width || 1440;
-        canvas.height = cfg.height || 900;
+        lastFrameSeq = 0;
+        canvas.width = cfg.width || 1280;
+        canvas.height = cfg.height || 800;
         ctx2d.fillStyle = "#111";
         ctx2d.fillRect(0, 0, canvas.width, canvas.height);
         await pumpFrameOnce();
         if (await abortIfStale()) return;
 
-        pumpTimer = setInterval(pumpFrameOnce, 85);
+        pumpTimer = setInterval(pumpFrameOnce, 50);
         if (!canvas.captureStream) throw new Error("WebRTC media capture unavailable");
-        localCanvasStream = canvas.captureStream(12);
+        localCanvasStream = canvas.captureStream(15);
         canvasStream = localCanvasStream;
 
         const candidates = Array.from(new Set(
@@ -607,7 +1552,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         let base = candidates[0];
         let iceServers = [];
         let iceDiscovered = false;
-        post("status", { text: "探活线路…" });
+        post("status", { text: "连接中" });
 
         for (const cand of candidates) {
           if (await abortIfStale()) return;
@@ -661,7 +1606,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         activeBaseUrl = base;
 
         if (cfg.enableMic && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          post("status", { text: "准备音频…" });
+          post("status", { text: "准备中" });
           try {
             localMicStream = await Promise.race([
               navigator.mediaDevices.getUserMedia({ audio: true }),
@@ -695,7 +1640,14 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         localPc.ontrack = (e) => {
           if (isStale(mySeq)) return;
           if (e.track.kind === "audio") {
-            document.getElementById("a").srcObject = e.streams[0] || new MediaStream([e.track]);
+            const stream = e.streams[0] || new MediaStream([e.track]);
+            const audioEl = document.getElementById("a");
+            if (audioEl) {
+              audioEl.srcObject = stream;
+              try { audioEl.play && audioEl.play().catch(() => {}); } catch {}
+            }
+            attachMeterStream(stream, true);
+            startAudioMeter();
           }
         };
         localPc.oniceconnectionstatechange = () => {
@@ -704,11 +1656,26 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         };
 
         if (localMicStream && localMicStream.getAudioTracks().length) {
+          attachMeterStream(localMicStream, false);
+          startAudioMeter();
           localMicStream.getAudioTracks().forEach(t => localPc.addTrack(t, localMicStream));
         } else {
           localPc.addTransceiver("audio", { direction: "recvonly" });
         }
-        localCanvasStream.getVideoTracks().forEach(t => localPc.addTrack(t, localCanvasStream));
+        localCanvasStream.getVideoTracks().forEach(t => {
+          try { t.contentHint = "detail"; } catch {}
+          const sender = localPc.addTrack(t, localCanvasStream);
+          try {
+            const params = sender.getParameters ? sender.getParameters() : null;
+            if (params) {
+              params.degradationPreference = "maintain-resolution";
+              if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+              params.encodings[0].maxBitrate = 1800000;
+              params.encodings[0].maxFramerate = 15;
+              sender.setParameters(params).catch(() => {});
+            }
+          } catch {}
+        });
 
         localDc = localPc.createDataChannel("oai-events", { negotiated: true, id: 0, ordered: true });
         dc = localDc;
@@ -744,10 +1711,11 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         if (await abortIfStale()) return;
         await localPc.setLocalDescription(offer);
         if (await abortIfStale()) return;
-        post("status", { text: "握手中…" });
-        await waitIce(localPc, 2500);
+        post("status", { text: "握手中" });
+        await waitIce(localPc, 600);
         if (await abortIfStale()) return;
 
+        const voiceName = String((cfg && cfg.voice) || "marin").trim().toLowerCase() || "marin";
         const bodyStr = JSON.stringify({
           session: {
             type: "skydive",
@@ -770,13 +1738,21 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           try {
             let r = await fetchWithTimeout(cand + "/v1/skydive/sessions", {
               method: "POST",
-              headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.apiKey },
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + cfg.apiKey,
+                "X-Heyroute-Realtime-Voice": voiceName
+              },
               body: bodyStr
             }, 12000);
             if (r.status === 404) {
               r = await fetchWithTimeout(cand + "/v1/realtime/sd", {
                 method: "POST",
-                headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cfg.apiKey },
+                headers: {
+                  "Content-Type": "application/json",
+                  "Authorization": "Bearer " + cfg.apiKey,
+                  "X-Heyroute-Realtime-Voice": voiceName
+                },
                 body: bodyStr
               }, 12000);
             }

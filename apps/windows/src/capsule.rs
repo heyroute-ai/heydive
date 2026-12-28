@@ -1006,6 +1006,7 @@ mod win32_capsule {
                 mic_muted: Arc::clone(&self.mic_muted),
                 effort: "low".to_string(),
                 mode: self.session_mode,
+                voice: cfg.voice,
             };
             let handle = transport::start_session(self.rt.handle(), params, cb);
             self.session = Some(handle);

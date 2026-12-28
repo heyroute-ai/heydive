@@ -592,4 +592,39 @@ public final class MacInputEngine {
 
         return true
     }
+
+    /// Pastes transcribed dictation text directly at the current cursor across any foreground app
+    /// via clipboard + synthetic `⌘V`, then restores the user's previous clipboard text after 220ms.
+    /// Returns `true` if pasted directly; returns `false` if Accessibility is missing (text stays on clipboard).
+    public func pasteTextAtCursor(_ text: String) -> Bool {
+        let pb = NSPasteboard.general
+        let previousString = pb.string(forType: .string)
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+
+        guard Self.isAccessibilityTrusted(prompt: false) else {
+            return false
+        }
+
+        // Send Command+V (keyCode 9 = 'v')
+        let src = CGEventSource(stateID: .hidSystemState)
+        if let kd = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: true),
+           let ku = CGEvent(keyboardEventSource: src, virtualKey: 9, keyDown: false) {
+            kd.flags = .maskCommand
+            ku.flags = .maskCommand
+            kd.post(tap: .cghidEventTap)
+            ku.post(tap: .cghidEventTap)
+        }
+
+        if let prev = previousString {
+            let expectedChangeCount = pb.changeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+                if NSPasteboard.general.changeCount == expectedChangeCount {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(prev, forType: .string)
+                }
+            }
+        }
+        return true
+    }
 }

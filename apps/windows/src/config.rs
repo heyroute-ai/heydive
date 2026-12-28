@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.3.3";
+pub const VERSION: &str = "0.4.0";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
 pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
 
@@ -23,12 +23,26 @@ pub enum SessionMode {
     Voice,
 }
 
+fn default_voice() -> String {
+    "marin".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeyDiveConfig {
     pub endpoint: String,
     pub provider: String,
     #[serde(default)]
     pub mode: SessionMode,
+    #[serde(default = "default_voice")]
+    pub voice: String,
+    #[serde(default)]
+    pub captions_enabled: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkey_enabled: bool,
 }
 
 impl Default for HeyDiveConfig {
@@ -37,6 +51,9 @@ impl Default for HeyDiveConfig {
             endpoint: DEFAULT_ENDPOINT.to_string(),
             provider: DEFAULT_PROVIDER.to_string(),
             mode: SessionMode::Screen,
+            voice: default_voice(),
+            captions_enabled: false,
+            global_hotkey_enabled: true,
         }
     }
 }
@@ -163,10 +180,43 @@ pub fn normalize_key(raw: &str) -> String {
     k
 }
 
+fn cli_arg_value(flag: &str) -> Option<String> {
+    let args: Vec<String> = env::args().collect();
+    for i in 0..args.len() {
+        if args[i] == flag {
+            if let Some(val) = args.get(i + 1) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        let prefix = format!("{}=", flag);
+        if let Some(rest) = args[i].strip_prefix(&prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_loopback_endpoint(raw: &str) -> bool {
+    let norm = normalize_endpoint(raw).to_ascii_lowercase();
+    norm.starts_with("http://127.0.0.1")
+        || norm.starts_with("https://127.0.0.1")
+        || norm.starts_with("http://localhost")
+        || norm.starts_with("https://localhost")
+}
+
 /// Build deduplicated ordered failover candidate list starting with the configured endpoint,
-/// followed by the 5 domestic signaling lines.
+/// followed by the 5 domestic signaling lines (loopback endpoints stay isolated).
 pub fn fallback_endpoints(primary: &str) -> Vec<String> {
     let norm_primary = normalize_endpoint(primary);
+    if is_loopback_endpoint(&norm_primary) {
+        return vec![norm_primary];
+    }
     let mut out = vec![norm_primary.clone()];
     for &candidate in DOMESTIC_SIGNALING_POOL {
         if candidate != norm_primary && !out.iter().any(|existing| existing == candidate) {
@@ -177,6 +227,27 @@ pub fn fallback_endpoints(primary: &str) -> Vec<String> {
 }
 
 pub fn load_config() -> HeyDiveConfig {
+    let mut cfg = load_disk_config();
+    if let Some(ep) = cli_arg_value("--endpoint") {
+        cfg.endpoint = normalize_endpoint(&ep);
+    }
+    if let Some(m) = cli_arg_value("--mode") {
+        match m.to_ascii_lowercase().as_str() {
+            "voice" => cfg.mode = SessionMode::Voice,
+            "screen" => cfg.mode = SessionMode::Screen,
+            _ => {}
+        }
+    }
+    if let Some(v) = cli_arg_value("--voice") {
+        let norm = v.trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            cfg.voice = norm;
+        }
+    }
+    cfg
+}
+
+fn load_disk_config() -> HeyDiveConfig {
     let primary = config_dir().join("config.json");
     if let Ok(raw) = fs::read_to_string(&primary) {
         if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(&raw) {
@@ -195,6 +266,9 @@ pub fn load_config() -> HeyDiveConfig {
                         endpoint: normalize_endpoint(ep),
                         provider: DEFAULT_PROVIDER.to_string(),
                         mode: SessionMode::Screen,
+                        voice: default_voice(),
+                        captions_enabled: false,
+                        global_hotkey_enabled: true,
                     };
                 }
             }
@@ -242,7 +316,7 @@ pub fn has_credential() -> bool {
 pub fn save_mode(mode: SessionMode) -> std::io::Result<()> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
-    let mut cfg = load_config();
+    let mut cfg = load_disk_config();
     cfg.mode = mode;
     let cfg_path = dir.join("config.json");
     let json = serde_json::to_string_pretty(&cfg)
@@ -254,7 +328,7 @@ pub fn save_credentials(endpoint: Option<&str>, api_key: &str) -> std::io::Resul
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
 
-    let mut cfg = load_config();
+    let mut cfg = load_disk_config();
     if let Some(ep) = endpoint {
         if !ep.trim().is_empty() {
             cfg.endpoint = normalize_endpoint(ep);
