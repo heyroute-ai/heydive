@@ -214,6 +214,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 HeyDive…", action: #selector(onShowAboutMenu), keyEquivalent: "")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "权限与连接设置…", action: #selector(onOpenWizardMenu), keyEquivalent: ",")
         appMenu.addItem(withTitle: "查看本地会话日志…", action: #selector(onOpenLogsMenu), keyEquivalent: "l")
         appMenu.addItem(.separator())
@@ -579,6 +581,10 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(stopItem)
         }
 
+        let aboutItem = NSMenuItem(title: "关于 HeyDive…", action: #selector(onShowAboutMenu), keyEquivalent: "")
+        aboutItem.target = self
+        menu.addItem(aboutItem)
+
         let quitItem = NSMenuItem(title: "退出 HeyDive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
 
@@ -603,6 +609,21 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onOpenCredentialsMenu() {
         wizardWindow.present(connectAfterFinish: false, forceEditCredentials: true, manualInspection: false)
+    }
+
+    @objc private func onShowAboutMenu() {
+        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+        let alert = NSAlert()
+        alert.messageText = "HeyDive \(version)"
+        alert.informativeText = "开源跨平台原生实时桌面协作客户端（AGPL-3.0）。\n\nGitHub：https://github.com/heyroute-ai/heydive"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "打开 GitHub 仓库")
+        alert.addButton(withTitle: "关闭")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "https://github.com/heyroute-ai/heydive") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func onOpenLogsMenu() {

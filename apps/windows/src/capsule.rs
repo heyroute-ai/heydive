@@ -61,11 +61,12 @@ mod win32_capsule {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, PostMessageW,
+        GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, MessageBoxW, PostMessageW,
         PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
         SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
         SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow,
-        GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDOK, MB_ICONINFORMATION, MB_OKCANCEL,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING,
         MF_UNCHECKED, MSG, PBT_APMSUSPEND, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
         SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
@@ -97,6 +98,7 @@ mod win32_capsule {
     const MENU_CONFIG_KEY: usize = 1005;
     const MENU_STOP_SESSION: usize = 1006;
     const MENU_QUIT: usize = 1007;
+    const MENU_ABOUT: usize = 1008;
 
     const CTRL_PROMPT_EDIT: isize = 2001;
     const CTRL_KEY_EDIT: isize = 2002;
@@ -820,6 +822,7 @@ mod win32_capsule {
                         w!("结束当前会话 (Ctrl+Shift+.)"),
                     );
                 }
+                let _ = AppendMenuW(menu, MF_STRING, MENU_ABOUT, w!("关于 HeyDive…"));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出 HeyDive"));
 
                 let mut pt = POINT::default();
@@ -867,6 +870,22 @@ mod win32_capsule {
                     }
                     MENU_STOP_SESSION => {
                         self.emergency_stop("menu_stop");
+                    }
+                    MENU_ABOUT => {
+                        let res = MessageBoxW(
+                            self.hwnd,
+                            w!("HeyDive — 开源跨平台原生实时桌面协作客户端（AGPL-3.0）\n\nGitHub：https://github.com/heyroute-ai/heydive\n\n点击「确定」在浏览器打开开源仓库。"),
+                            w!("关于 HeyDive"),
+                            MB_OKCANCEL | MB_ICONINFORMATION,
+                        );
+                        if res == IDOK {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let _ = Command::new("cmd")
+                                .args(["/C", "start", "", "https://github.com/heyroute-ai/heydive"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
                     }
                     MENU_QUIT => {
                         self.stop_and_wait_for_hangup("quit");
