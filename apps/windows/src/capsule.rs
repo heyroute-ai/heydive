@@ -967,16 +967,7 @@ mod win32_capsule {
                 return;
             }
             if let Some(ref sess) = self.session {
-                if self.dictation.is_recording() {
-                let elapsed = self
-                    .dictation_start
-                    .map(|s| s.elapsed().as_secs())
-                    .unwrap_or(0);
-                let label = format!("听写 {:02}:{:02}", elapsed / 60, elapsed % 60);
-                (label, OverlayColor::rgba(0.98, 0.36, 0.30, 1.0), true)
-            } else if self.dictation_finishing {
-                ("识别中…".to_string(), OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), true)
-            } else if self.is_connected {
+                if self.is_connected {
                     logger::info("input.text_sent", &[("chars", &trimmed.chars().count().to_string())]);
                     sess.send_text(trimmed);
                     return;
