@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.4.2";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
 pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
 
