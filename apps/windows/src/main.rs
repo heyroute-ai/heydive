@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod playout;
 pub mod sequencer;
 pub mod transport;
+pub mod update;
 pub mod video;
 
 use serde_json::json;
@@ -94,7 +95,9 @@ fn main() {
 
     enable_per_monitor_dpi_v2();
 
-    let _single_instance_guard = match acquire_single_instance_mutex() {
+    update::clean_up();
+
+    let single_instance_guard = match acquire_single_instance_mutex() {
         Some(g) => g,
         None => {
             wake_existing_capsule_window();
@@ -113,8 +116,13 @@ fn main() {
         }
     };
 
-    if let Err(e) = capsule::run_desktop_app(rt) {
-        logger::error("app.fatal", &[("error", &e)]);
+    match capsule::run_desktop_app(rt) {
+        Ok(Some(update)) => {
+            drop(single_instance_guard);
+            update::install_and_restart(&update);
+        }
+        Ok(None) => {}
+        Err(e) => logger::error("app.fatal", &[("error", &e)]),
     }
 }
 

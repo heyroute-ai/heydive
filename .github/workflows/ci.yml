@@ -26,10 +26,12 @@ jobs:
             macos:
               - 'apps/macos/**'
               - 'protocol/**'
+              - 'scripts/**'
               - '.github/workflows/ci.yml'
             windows:
               - 'apps/windows/**'
               - 'protocol/**'
+              - 'scripts/**'
               - '.github/workflows/ci.yml'
 
   build-macos:
@@ -46,6 +48,26 @@ jobs:
           ARCH="$(uname -m)"
           echo "Runner arch: ${ARCH}"
           test "${ARCH}" = "arm64"
+      - name: Import Signing Certificate
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          P12: ${{ secrets.MACOS_CODESIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
+        run: |
+          # Without the usual certificate every user would have to grant the permissions again.
+          test -n "${P12}" || { echo "MACOS_CODESIGN_P12 is not set"; exit 1; }
+          KEYCHAIN="${RUNNER_TEMP}/signing.keychain-db"; PASSWORD="$(uuidgen)"
+          echo "${P12}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+          security create-keychain -p "${PASSWORD}" "${KEYCHAIN}"
+          security set-keychain-settings "${KEYCHAIN}"
+          security unlock-keychain -p "${PASSWORD}" "${KEYCHAIN}"
+          security import "${RUNNER_TEMP}/cert.p12" -k "${KEYCHAIN}" -P "${P12_PASSWORD}" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${PASSWORD}" "${KEYCHAIN}" > /dev/null
+          rm "${RUNNER_TEMP}/cert.p12"
+          IDENTITY="$(security find-identity -p codesigning "${KEYCHAIN}" | awk '/1\)/{print $2; exit}')"
+          test -n "${IDENTITY}"
+          echo "HEYDIVE_CODESIGN_IDENTITY=${IDENTITY}" >> "${GITHUB_ENV}"
+          echo "HEYDIVE_CODESIGN_KEYCHAIN=${KEYCHAIN}" >> "${GITHUB_ENV}"
       - name: Build & Verify HeyDive.app
         run: |
           chmod +x apps/macos/scripts/build-app.sh
@@ -69,6 +91,8 @@ jobs:
           PY
       - name: Run Self Tests
         run: swift run --package-path apps/macos HeyDiveSelfTest
+      - name: Test One-Click Update
+        run: ./apps/macos/scripts/test-update.sh
 
       - name: Package Release Archive & Checksum
         if: startsWith(github.ref, 'refs/tags/v')
@@ -89,11 +113,6 @@ jobs:
           path: |
             dist/HeyDive-macos-arm64.zip
             dist/SHA256SUMS.txt
-      - name: Upload macOS Release Asset
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/HeyDive-macos-arm64.zip
 
   build-windows:
     name: Build & Verify Windows Native Client
@@ -119,6 +138,9 @@ jobs:
           Write-Host "Verified Windows version: $CargoVer"
       - name: Run Unit Tests
         run: cargo test --manifest-path apps/windows/Cargo.toml
+      - name: Test One-Click Update
+        shell: pwsh
+        run: ./apps/windows/scripts/test-update.ps1
       - name: Build Release & Verify --doctor
         shell: pwsh
         run: |
@@ -130,36 +152,40 @@ jobs:
           path: |
             dist/HeyDive-windows-x86_64.zip
             dist/SHA256SUMS.txt
-      - name: Upload Windows Release Asset
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/HeyDive-windows-x86_64.zip
 
-  publish-checksums:
-    name: Publish Combined SHA256SUMS.txt
+  # The only job that touches the release page, so "latest" never points at a release that lacks a package.
+  publish-release:
+    name: Publish Release
     needs: [build-macos, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download macOS Checksum
+      - uses: actions/checkout@v4
+      - name: Download macOS Package
         uses: actions/download-artifact@v4
         with:
           name: HeyDive-macos-release
           path: artifacts/macos
-      - name: Download Windows Checksum
+      - name: Download Windows Package
         uses: actions/download-artifact@v4
         with:
           name: HeyDive-windows-x86_64
           path: artifacts/windows
-      - name: Merge SHA256SUMS.txt (LF)
+      - name: Collect Packages, Checksums & Update Manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
-          mkdir -p release
+          mkdir release
+          cp artifacts/macos/HeyDive-macos-arm64.zip artifacts/windows/HeyDive-windows-x86_64.zip release/
           cat artifacts/macos/SHA256SUMS.txt artifacts/windows/SHA256SUMS.txt | tr -d '\r' | LC_ALL=C sort -k2 -u > release/SHA256SUMS.txt
-          cat release/SHA256SUMS.txt
-          grep -q '  HeyDive-macos-arm64.zip$' release/SHA256SUMS.txt
-          grep -q '  HeyDive-windows-x86_64.zip$' release/SHA256SUMS.txt
-      - name: Upload Release SHA256SUMS.txt
+          (cd release && sha256sum --check --strict SHA256SUMS.txt && test "$(wc -l < SHA256SUMS.txt)" -eq 2)
+          SIGNED="$(node scripts/make-update-manifest.mjs sign "${GITHUB_REF_NAME#v}" release release/latest.json)"
+          echo "${SIGNED}"
+          # The apps only accept manifests signed with the key they were built with.
+          KEY="${SIGNED##* }"
+          grep -qF "\"${KEY}\"" apps/macos/Sources/HeyDiveCore/ConfigStore.swift
+          grep -qF "\"${KEY}\"" apps/windows/src/update.rs
+      - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          files: release/SHA256SUMS.txt
+          files: release/*

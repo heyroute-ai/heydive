@@ -140,7 +140,9 @@ PLIST
 
 xattr -cr "${OUT_APP}" 2>/dev/null || true
 SIGN_ID="${HEYDIVE_CODESIGN_IDENTITY:--}"
-codesign --force --deep --identifier "ai.heyroute.heydive" --sign "${SIGN_ID}" "${OUT_APP}"
+# Permissions survive an update only when every release is signed with the same certificate.
+codesign --force --deep --identifier "ai.heyroute.heydive" \
+  ${HEYDIVE_CODESIGN_KEYCHAIN:+--keychain "${HEYDIVE_CODESIGN_KEYCHAIN}"} --sign "${SIGN_ID}" "${OUT_APP}"
 
 if [[ -z "${EXPLICIT_OUT}" ]]; then
   mkdir -p "${DIST_DIR}"

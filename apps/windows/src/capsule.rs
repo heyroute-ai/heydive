@@ -10,16 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::update::{self, Prepared};
+
 pub const CAPSULE_CLASS_NAME: &str = "HeyDiveCapsuleWindow";
 pub const WM_WAKE_EXISTING: u32 = 0x8000 + 1;
 
+/// Returns the update to install, if that is why the app is quitting.
 #[cfg(windows)]
-pub fn run_desktop_app(rt: tokio::runtime::Runtime) -> Result<(), String> {
+pub fn run_desktop_app(rt: tokio::runtime::Runtime) -> Result<Option<Prepared>, String> {
     win32_capsule::run(rt)
 }
 
 #[cfg(not(windows))]
-pub fn run_desktop_app(_rt: tokio::runtime::Runtime) -> Result<(), String> {
+pub fn run_desktop_app(_rt: tokio::runtime::Runtime) -> Result<Option<Prepared>, String> {
     Err("Desktop UI is only supported on Windows".to_string())
 }
 
@@ -107,7 +110,9 @@ mod win32_capsule {
     const MENU_STOP_SESSION: usize = 1006;
     const MENU_QUIT: usize = 1007;
     const MENU_ABOUT: usize = 1008;
+    const MENU_UPDATE: usize = 1012;
     const MENU_VOICE_BASE: usize = 1100;
+    const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
     const CTRL_PROMPT_EDIT: isize = 2001;
     const CTRL_KEY_EDIT: isize = 2002;
@@ -122,6 +127,29 @@ mod win32_capsule {
         Text,
         Menu,
         Call,
+    }
+
+    /// What the background update tasks report back to the UI thread.
+    enum UpdateEvent {
+        Found(update::Release),
+        UpToDate,
+        NotReplaceable(update::Release),
+        Ready(Prepared),
+        Failed(String),
+    }
+
+    #[derive(Default)]
+    struct UpdateState {
+        available: Option<update::Release>,
+        working: bool,
+        /// Downloaded and checked; installed once no call or dictation is running.
+        ready: Option<Prepared>,
+        events: Arc<Mutex<Vec<UpdateEvent>>>,
+        /// Handed to `main` when the app quits to update.
+        on_exit: Arc<Mutex<Option<Prepared>>>,
+        next_check: Option<Instant>,
+        start_now_at: Option<Instant>,
+        confirm_at: Option<Instant>,
     }
 
     struct CapsuleState {
@@ -176,6 +204,7 @@ mod win32_capsule {
         last_esc_at: Option<Instant>,
         last_courtesy_toast_at: Option<Instant>,
         drawer_visible: bool,
+        update: UpdateState,
 
         // Pointer drag / hover
         hover_zone: HitZone,
@@ -1111,6 +1140,8 @@ mod win32_capsule {
                         w!("结束当前会话 (Ctrl+Shift+.)"),
                     );
                 }
+                let update_label = to_wide(&self.update_label());
+                let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, PCWSTR(update_label.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_ABOUT, w!("关于 HeyDive…"));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("退出 HeyDive"));
 
@@ -1203,6 +1234,7 @@ mod win32_capsule {
                     MENU_STOP_SESSION => {
                         self.emergency_stop("menu_stop");
                     }
+                    MENU_UPDATE => self.update_now(),
                     MENU_ABOUT => {
                         let res = MessageBoxW(
                             self.hwnd,
@@ -1211,12 +1243,7 @@ mod win32_capsule {
                             MB_OKCANCEL | MB_ICONINFORMATION,
                         );
                         if res == IDOK {
-                            use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                            let _ = Command::new("cmd")
-                                .args(["/C", "start", "", "https://github.com/heyroute-ai/heydive"])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .spawn();
+                            open_in_browser("https://github.com/heyroute-ai/heydive");
                         }
                     }
                         MENU_QUIT => {
@@ -1225,6 +1252,153 @@ mod win32_capsule {
                         }
                         _ => {}
                     }
+                }
+            }
+        }
+
+        fn start_updates(&mut self) {
+            let now = Instant::now();
+            let has = |flag: &str| std::env::args().any(|a| a == flag);
+            if has("--updated") {
+                self.update.confirm_at = Some(now + Duration::from_secs(2));
+            } else if has("--update-failed") {
+                self.show_toast("更新失败，已还原", OverlayColor::rgba(0.98, 0.45, 0.35, 1.0), 3000);
+            }
+            if has("--update-now") {
+                self.update.start_now_at = Some(now + Duration::from_secs(1));
+            } else if update::enabled() {
+                self.update.next_check = Some(now + Duration::from_secs(5));
+            }
+        }
+
+        fn is_busy(&self) -> bool {
+            self.is_connected
+                || self.is_connecting
+                || self.dictation.is_recording()
+                || self.dictation_finishing
+        }
+
+        fn update_label(&self) -> String {
+            match &self.update {
+                UpdateState { ready: Some(_), .. } => "结束后自动更新".into(),
+                UpdateState { working: true, .. } => "正在更新…".into(),
+                UpdateState { available: Some(r), .. } => format!("更新到 {}", r.version),
+                _ => "检查更新".into(),
+            }
+        }
+
+        /// Installs the known update, or looks for one first.
+        fn update_now(&mut self) {
+            if self.update.working || self.update.ready.is_some() {
+                return;
+            }
+            if !update::enabled() {
+                self.show_toast("此版本不支持更新", OverlayColor::rgba(0.98, 0.72, 0.22, 1.0), 2000);
+                return;
+            }
+            self.update.working = true;
+            self.show_toast("正在更新…", OverlayColor::rgba(0.25, 0.76, 0.98, 1.0), 30_000);
+            let known = self.update.available.clone();
+            let events = Arc::clone(&self.update.events);
+            self.rt.spawn(async move {
+                let found = match known {
+                    Some(release) => Ok(Some(release)),
+                    None => update::check().await,
+                };
+                let event = match found {
+                    Ok(None) => UpdateEvent::UpToDate,
+                    Ok(Some(release)) if !update::can_replace() => UpdateEvent::NotReplaceable(release),
+                    Ok(Some(release)) => match update::prepare(&release).await {
+                        Ok(prepared) => UpdateEvent::Ready(prepared),
+                        Err(e) => UpdateEvent::Failed(e),
+                    },
+                    Err(e) => UpdateEvent::Failed(e),
+                };
+                if let Ok(mut q) = events.lock() {
+                    q.push(event);
+                }
+            });
+        }
+
+        /// Called from the UI timer.
+        fn poll_update(&mut self) {
+            let now = Instant::now();
+            let due = |at: &mut Option<Instant>| at.is_some_and(|t| now >= t) && at.take().is_some();
+            if due(&mut self.update.confirm_at) {
+                // Still responsive two seconds in: tell the old version that it can go.
+                update::confirm_healthy();
+                logger::info("update.installed", &[("version", config::VERSION)]);
+                let text = format!("已更新到 {}", config::VERSION);
+                self.show_toast(&text, OverlayColor::rgba(0.20, 0.88, 0.54, 1.0), 3000);
+            }
+            if due(&mut self.update.start_now_at) {
+                self.update_now();
+            }
+            if due(&mut self.update.next_check) {
+                self.update.next_check = Some(now + UPDATE_CHECK_INTERVAL);
+                if self.update.available.is_none() && !self.update.working {
+                    let events = Arc::clone(&self.update.events);
+                    self.rt.spawn(async move {
+                        if let (Ok(Some(release)), Ok(mut q)) = (update::check().await, events.lock()) {
+                            q.push(UpdateEvent::Found(release));
+                        }
+                    });
+                }
+            }
+
+            let events = self
+                .update
+                .events
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            for event in events {
+                self.handle_update_event(event);
+            }
+
+            if !self.is_busy() {
+                if let Some(prepared) = self.update.ready.take() {
+                    if let Ok(mut slot) = self.update.on_exit.lock() {
+                        *slot = Some(prepared);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        }
+
+        fn handle_update_event(&mut self, event: UpdateEvent) {
+            let blue = OverlayColor::rgba(0.25, 0.76, 0.98, 1.0);
+            let red = OverlayColor::rgba(0.98, 0.45, 0.35, 1.0);
+            if !matches!(event, UpdateEvent::Found(_)) {
+                self.update.working = false;
+            }
+            match event {
+                UpdateEvent::Found(release) => {
+                    logger::info("update.available", &[("version", &release.version)]);
+                    if !self.is_busy() && !self.update.working {
+                        self.show_toast(&format!("有新版 {}", release.version), blue, 3000);
+                    }
+                    self.update.available = Some(release);
+                }
+                UpdateEvent::UpToDate => self.show_toast("已是最新版本", blue, 2000),
+                UpdateEvent::NotReplaceable(release) => {
+                    logger::warn("update.not_replaceable", &[]);
+                    self.show_toast("请手动下载安装", red, 2400);
+                    open_in_browser(&update::manual_download_url(&release));
+                    self.update.available = Some(release);
+                }
+                UpdateEvent::Ready(prepared) => {
+                    logger::info("update.ready", &[("version", &prepared.version)]);
+                    if self.is_busy() {
+                        self.show_toast("结束后自动更新", blue, 2000);
+                    }
+                    self.update.ready = Some(prepared);
+                }
+                UpdateEvent::Failed(error) => {
+                    logger::error("update.failed", &[("error", &error)]);
+                    self.show_toast("更新失败，稍后再试", red, 2400);
                 }
             }
         }
@@ -1695,6 +1869,15 @@ mod win32_capsule {
         }
     }
 
+    fn open_in_browser(url: &str) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
@@ -1711,7 +1894,7 @@ mod win32_capsule {
         }
     }
 
-    pub fn run(rt: tokio::runtime::Runtime) -> Result<(), String> {
+    pub fn run(rt: tokio::runtime::Runtime) -> Result<Option<Prepared>, String> {
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None)
                 .map_err(|e| format!("GetModuleHandleW: {}", e))?
@@ -1863,6 +2046,7 @@ mod win32_capsule {
                 }),
             );
 
+            let update_on_exit = Arc::new(Mutex::new(None));
             let initial_cfg = config::load_config();
             let state = Box::new(CapsuleState {
                 rt,
@@ -1912,6 +2096,7 @@ mod win32_capsule {
                 last_esc_at: None,
                 last_courtesy_toast_at: None,
                 drawer_visible: false,
+                update: UpdateState { on_exit: Arc::clone(&update_on_exit), ..Default::default() },
                 hover_zone: HitZone::Drag,
                 dragging: false,
                 drag_cursor_start: POINT::default(),
@@ -1954,6 +2139,8 @@ mod win32_capsule {
                 ],
             );
 
+            (*state_ptr).start_updates();
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
                 // Handle Enter/Esc inside prompt drawer & key card
@@ -1984,7 +2171,8 @@ mod win32_capsule {
             let _ = UnregisterHotKey(hwnd, HOTKEY_DICTATE_ID);
             let _ = DestroyWindow(drawer_hwnd);
             let _ = DestroyWindow(keycard_hwnd);
-            Ok(())
+            let update = update_on_exit.lock().ok().and_then(|mut u| u.take());
+            Ok(update)
         }
     }
 
@@ -2195,6 +2383,7 @@ mod win32_capsule {
             let st = &mut *ptr;
             match msg {
                 WM_TIMER => {
+                    st.poll_update();
                     st.render();
                     return LRESULT(0);
                 }
