@@ -811,7 +811,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         } else if msg.contains("402") || msg.contains("403") {
                             self.showTemporaryStatus("余额不足", duration: 1.8)
                         } else if msg.contains("404") {
-                            self.showTemporaryStatus("未开通STT", duration: 1.8)
+                            self.showTemporaryStatus("语音输入暂不可用", duration: 1.8)
                         } else {
                             self.showTemporaryStatus("识别失败", duration: 1.8)
                         }

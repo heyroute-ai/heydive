@@ -218,7 +218,7 @@ public final class VoiceDictationRecorder {
                     } else if code == 401 || code == 402 || code == 403 {
                         return .failure(NSError(domain: "HeyDiveDictation", code: code, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"]))
                     } else if code == 404 {
-                        lastError = NSError(domain: "HeyDiveDictation", code: 404, userInfo: [NSLocalizedDescriptionKey: "模型未开通 (404)"])
+                        lastError = NSError(domain: "HeyDiveDictation", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前线路暂不支持语音输入 (404)"])
                         continue
                     } else {
                         lastError = NSError(domain: "HeyDiveDictation", code: code, userInfo: [NSLocalizedDescriptionKey: "识别失败 (HTTP \(code))"])

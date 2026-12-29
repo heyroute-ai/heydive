@@ -603,7 +603,7 @@ pub async fn transcribe_wav(
                     } else if matches!(code, 401 | 402 | 403) {
                         return Err(format!("HTTP {}", code));
                     } else if code == 404 {
-                        last_error = "模型未开通 (404)".to_string();
+                        last_error = "当前线路暂不支持语音输入 (404)".to_string();
                         continue;
                     } else {
                         last_error = format!("识别失败 (HTTP {})", code);
