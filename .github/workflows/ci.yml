@@ -49,21 +49,29 @@ jobs:
           echo "Runner arch: ${ARCH}"
           test "${ARCH}" = "arm64"
       - name: Import Signing Certificate
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          P12: ${{ secrets.MACOS_CODESIGN_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_CODESIGN_PASSWORD }}
+          # Only releases get the real certificate. Other builds go through the same steps with a throwaway one.
+          P12: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_CODESIGN_P12 || '' }}
+          P12_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_CODESIGN_PASSWORD || 'throwaway' }}
         run: |
-          # Without the usual certificate every user would have to grant the permissions again.
-          test -n "${P12}" || { echo "MACOS_CODESIGN_P12 is not set"; exit 1; }
           KEYCHAIN="${RUNNER_TEMP}/signing.keychain-db"; PASSWORD="$(uuidgen)"
-          echo "${P12}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+          if [ -n "${P12}" ]; then
+            echo "${P12}" | base64 --decode > "${RUNNER_TEMP}/cert.p12"
+          else
+            # Without the usual certificate every user would have to grant the permissions again.
+            case "${GITHUB_REF}" in refs/tags/v*) echo "MACOS_CODESIGN_P12 is not set"; exit 1;; esac
+            printf '[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=Throwaway\n[v3]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > "${RUNNER_TEMP}/cert.cnf"
+            /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "${RUNNER_TEMP}/cert.cnf" -keyout "${RUNNER_TEMP}/key.pem" -out "${RUNNER_TEMP}/cert.pem"
+            /usr/bin/openssl pkcs12 -export -inkey "${RUNNER_TEMP}/key.pem" -in "${RUNNER_TEMP}/cert.pem" -out "${RUNNER_TEMP}/cert.p12" -passout "pass:${P12_PASSWORD}"
+          fi
           security create-keychain -p "${PASSWORD}" "${KEYCHAIN}"
           security set-keychain-settings "${KEYCHAIN}"
           security unlock-keychain -p "${PASSWORD}" "${KEYCHAIN}"
           security import "${RUNNER_TEMP}/cert.p12" -k "${KEYCHAIN}" -P "${P12_PASSWORD}" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "${PASSWORD}" "${KEYCHAIN}" > /dev/null
           rm "${RUNNER_TEMP}/cert.p12"
+          # codesign on macOS 15 finds an identity only in keychains on the search list.
+          security list-keychains -d user -s "${KEYCHAIN}" login.keychain-db
           IDENTITY="$(security find-identity -p codesigning "${KEYCHAIN}" | awk '/1\)/{print $2; exit}')"
           test -n "${IDENTITY}"
           echo "HEYDIVE_CODESIGN_IDENTITY=${IDENTITY}" >> "${GITHUB_ENV}"

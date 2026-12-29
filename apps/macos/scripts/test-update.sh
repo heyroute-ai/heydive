@@ -71,6 +71,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), functools.partial(Quiet, directory=sys.argv[2])).serve_forever()
 PY
 python3 "$W/server.py" "$PORT" "$W/www" & SERVER=$!
+curl -fsS --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null "http://127.0.0.1:$PORT/"
 
 publish() { "$JS" "$ROOT/scripts/make-update-manifest.mjs" sign "$1" "$W/www/v$1" "$W/www/latest.json" >/dev/null; }
 installed() { defaults read "$APP/Contents/Info" CFBundleShortVersionString; }

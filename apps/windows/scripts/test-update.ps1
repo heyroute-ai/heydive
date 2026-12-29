@@ -62,6 +62,9 @@ try {
     Set-Content (Join-Path $Www "HeyDive-macos-arm64.zip") "unused"
   }
   $Server = Start-Process python -ArgumentList "-m", "http.server", $Port, "--bind", "127.0.0.1", "--directory", (Join-Path $W "www") -PassThru -WindowStyle Hidden
+  for ($i = 0; ; $i++) {
+    try { Invoke-WebRequest "http://127.0.0.1:$Port/" -TimeoutSec 2 | Out-Null; break } catch { if ($i -ge 30) { throw "download server did not start" }; Start-Sleep -Milliseconds 500 }
+  }
   $env:USERPROFILE = $UserHome; $env:HOME = $UserHome; $env:APPDATA = Join-Path $W "appdata"
 
   Publish "9.0.2"; Start-Old
