@@ -21,3 +21,12 @@ HeyDive is an open-source, cross-platform native desktop co-pilot featuring a fu
    - With Command Line Tools only (no Xcode), SDK 27 lacks the SwiftUI macro plugin; build with `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`.
    - Windows / Rust: run `cargo check --manifest-path apps/windows/Cargo.toml` when modifying Windows modules.
    - Windows UI code (`capsule.rs`) only compiles on Windows. A local check on another OS does not cover it; wait for CI.
+   - One-click update: `./apps/macos/scripts/test-update.sh` and, on Windows, `./apps/windows/scripts/test-update.ps1`. They update a throwaway copy of the real app from a local server, including a new version that cannot start.
+
+## Releases
+
+Push a tag `vX.Y.Z` that matches both version numbers. `ci.yml` builds and tests both apps, then one job publishes the packages, `SHA256SUMS.txt` and the signed `latest.json` together.
+
+- The apps install only what `latest.json` names, and only if it is signed with the key whose public half is built into them (`updatePublicKey` in `ConfigStore.swift`, `PUBLIC_KEY` in `update.rs`). The private half is the `UPDATE_SIGNING_KEY` secret. Losing it means installed apps can never update themselves again, so keep an offline backup.
+- Every macOS release must be signed with the same certificate (`MACOS_CODESIGN_P12`, `MACOS_CODESIGN_PASSWORD`). macOS ties the Accessibility, Screen Recording and Microphone permissions to it; with another certificate every user has to grant them again.
+- Updates only go up. To withdraw a bad release, publish a higher version.
