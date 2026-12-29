@@ -196,7 +196,8 @@ public enum AppUpdater {
         if [ -f "$marker" ]; then rm -f "$marker"; echo "$sha" > "$record"; chmod 600 "$record"; rm -rf "$work"; exit 0; fi
         n=$((n+1)); sleep 0.2
       done
-      pkill -9 -f "^$app/Contents/MacOS/HeyDive" ; sleep 0.3
+      # pkill takes a pattern: the path may hold characters like the brackets in "HeyDive (1).app".
+      pkill -9 -f "^$(printf %s "$app" | sed 's/[][\.*^$()+?{}|]/\\&/g')/Contents/MacOS/HeyDive"; sleep 0.3
       mv "$app" "$work/failed.app"
     fi
     mv "$work/old.app" "$app"
