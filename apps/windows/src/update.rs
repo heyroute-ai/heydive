@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// The environment variables are read at build time, for the end-to-end test only.
 const PUBLIC_KEY: &str = match option_env!("HEYDIVE_TEST_UPDATE_KEY") {
     Some(key) => key,
-    None => "",
+    None => "FIuLeuVEnZKxYwrxoCcJqKkDjH9zj5HtMUAedlojcf0=",
 };
 const TEST_BASE: Option<&str> = option_env!("HEYDIVE_TEST_UPDATE_BASE");
 const MIRRORS: &[&str] = &["work", "shop", "icu", "fun"];
