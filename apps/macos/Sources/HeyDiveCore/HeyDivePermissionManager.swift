@@ -2,8 +2,8 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
-import CryptoKit
 import Foundation
+import Security
 
 public enum HeyDivePermissionManager {
     private static var binaryStateURL: URL {
@@ -19,7 +19,7 @@ public enum HeyDivePermissionManager {
     private static var processLaunchScreenGranted: Bool?
 
     private struct BinaryPermissionState: Codable {
-        var execSHA256: String
+        var identity: String
         var didCleanStaleTCC: Bool
         var didNativePromptScreen: Bool
         var didNativePromptAX: Bool
@@ -27,23 +27,29 @@ public enum HeyDivePermissionManager {
         var userSkippedAX: Bool
     }
 
-    public static func currentExecutableSHA256() -> String {
-        guard let execURL = Bundle.main.executableURL,
-              let data = try? Data(contentsOf: execURL) else {
-            return "unknown"
-        }
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
+    /// What macOS ties permissions to: the app's designated requirement. It stays the same between
+    /// versions signed with the same certificate, and differs for every ad-hoc signed build.
+    public static let signingIdentity: String = {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        var requirement: SecRequirement?
+        var text: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code = code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode = staticCode,
+              SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) == errSecSuccess, let requirement = requirement,
+              SecRequirementCopyString(requirement, [], &text) == errSecSuccess, let text = text
+        else { return "unknown" }
+        return text as String
+    }()
 
-    private static func loadState(currentHash: String) -> BinaryPermissionState {
+    private static func loadState(for identity: String) -> BinaryPermissionState {
         if let data = try? Data(contentsOf: binaryStateURL),
            let decoded = try? JSONDecoder().decode(BinaryPermissionState.self, from: data),
-           decoded.execSHA256 == currentHash {
+           decoded.identity == identity {
             return decoded
         }
         return BinaryPermissionState(
-            execSHA256: currentHash,
+            identity: identity,
             didCleanStaleTCC: false,
             didNativePromptScreen: false,
             didNativePromptAX: false,
@@ -125,8 +131,7 @@ public enum HeyDivePermissionManager {
         clearScreenProbeMarker()
         unregisterDuplicateAppBundles()
 
-        let hash = currentExecutableSHA256()
-        var state = loadState(currentHash: hash)
+        var state = loadState(for: signingIdentity)
 
         let initialScreen = CGPreflightScreenCaptureAccess()
         processLaunchScreenGranted = initialScreen
@@ -178,12 +183,12 @@ public enum HeyDivePermissionManager {
     }
 
     public static func didUserSkipAccessibility() -> Bool {
-        let state = loadState(currentHash: currentExecutableSHA256())
+        let state = loadState(for: signingIdentity)
         return state.userSkippedAX
     }
 
     public static func markUserSkippedAccessibility() {
-        var state = loadState(currentHash: currentExecutableSHA256())
+        var state = loadState(for: signingIdentity)
         state.userSkippedAX = true
         saveState(state)
     }
@@ -196,8 +201,7 @@ public enum HeyDivePermissionManager {
     }
 
     public static func triggerScreenPermissionAction() {
-        let hash = currentExecutableSHA256()
-        var state = loadState(currentHash: hash)
+        var state = loadState(for: signingIdentity)
         if !state.didNativePromptScreen {
             state.didNativePromptScreen = true
             saveState(state)
@@ -210,8 +214,7 @@ public enum HeyDivePermissionManager {
     }
 
     public static func triggerAccessibilityPermissionAction() {
-        let hash = currentExecutableSHA256()
-        var state = loadState(currentHash: hash)
+        var state = loadState(for: signingIdentity)
         if !state.didNativePromptAX {
             state.didNativePromptAX = true
             saveState(state)
@@ -235,8 +238,7 @@ public enum HeyDivePermissionManager {
             completion?(false)
             return
         }
-        let hash = currentExecutableSHA256()
-        var state = loadState(currentHash: hash)
+        var state = loadState(for: signingIdentity)
         guard !state.didNativePromptMic else {
             completion?(false)
             return

@@ -64,6 +64,15 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private var sleepObserver: NSObjectProtocol?
     private var toastGeneration: UInt64 = 0
 
+    private lazy var updater = UpdateController(
+        vm: islandVM,
+        isBusy: { [weak self] in
+            guard let self = self else { return true }
+            return self.isConnected || self.isConnecting || self.islandVM.isDictationBusy
+        },
+        toast: { [weak self] in self?.showTemporaryStatus($0, duration: $1) }
+    )
+
     private var isConnected = false
     private var isConnecting = false
     private var currentMode: HeyDiveSessionMode = HeyDiveConfigStore.loadMode()
@@ -187,6 +196,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             "microphone": AVCaptureDevice.authorizationStatus(for: .audio).rawValue
         ])
 
+        updater.start()
+
         if CommandLine.arguments.contains("--preview-canvas") {
             showCanvasReadyPreview(screen: screen)
         }
@@ -237,6 +248,10 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         islandVM.onOpenLogs = { [weak self] in
             self?.collapseExpandedPanel()
             self?.onOpenLogsMenu()
+        }
+        islandVM.onUpdate = { [weak self] in
+            self?.collapseExpandedPanel()
+            self?.updater.updateNow()
         }
         islandVM.onQuit = { [weak self] in
             self?.collapseExpandedPanel()

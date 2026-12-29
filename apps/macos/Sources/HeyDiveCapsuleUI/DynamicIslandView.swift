@@ -23,6 +23,8 @@ public final class HeyDiveIslandViewModel: ObservableObject {
     @Published public var lastDictationText: String = ""
     @Published public var hasAccessibilityPermission: Bool = true
     @Published public var promptDrawerOpen: Bool = false
+    /// Replaces the footer's plain "更新" while there is something to say about an update.
+    @Published public var updateLabel: String? = nil
 
     public var onToggleExpand: (() -> Void)?
     public var onSelectMode: ((HeyDiveSessionMode) -> Void)?
@@ -44,6 +46,7 @@ public final class HeyDiveIslandViewModel: ObservableObject {
     public var onWizard: (() -> Void)?
     public var onResetPosition: (() -> Void)?
     public var onOpenLogs: (() -> Void)?
+    public var onUpdate: (() -> Void)?
     public var onQuit: (() -> Void)?
 
     public init() {}
@@ -489,9 +492,10 @@ public struct DynamicIslandView: View {
                 .padding(.top, 1)
 
             HStack(spacing: 4) {
-                footerAction("配置", isDestructive: false) { vm.onWizard?() }
-                footerAction("归位", isDestructive: false) { vm.onResetPosition?() }
-                footerAction("日志", isDestructive: false) { vm.onOpenLogs?() }
+                footerAction("配置") { vm.onWizard?() }
+                footerAction("归位") { vm.onResetPosition?() }
+                footerAction("日志") { vm.onOpenLogs?() }
+                footerAction(vm.updateLabel ?? "更新", isHighlighted: vm.updateLabel != nil) { vm.onUpdate?() }
                 footerAction("退出", isDestructive: true) { vm.onQuit?() }
             }
             .padding(.bottom, 1)
@@ -830,18 +834,29 @@ public struct DynamicIslandView: View {
         .buttonStyle(SpringPillButtonStyle(hoverScale: 1.02, pressScale: 0.95))
     }
 
-    private func footerAction(_ title: String, isDestructive: Bool, action: @escaping () -> Void) -> some View {
+    private func footerAction(
+        _ title: String,
+        isDestructive: Bool = false,
+        isHighlighted: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: isHighlighted ? .semibold : .medium))
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundStyle(
                     isDestructive
                         ? Color(red: 0.98, green: 0.45, blue: 0.42).opacity(0.92)
-                        : Color.white.opacity(0.68)
+                        : Color.white.opacity(isHighlighted ? 1 : 0.68)
                 )
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, isHighlighted ? 9 : 0)
+                .frame(maxWidth: isHighlighted ? nil : .infinity)
                 .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.001)))
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHighlighted ? vm.accentColor.opacity(0.32) : Color.white.opacity(0.001))
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(SpringPillButtonStyle(hoverScale: 1.04, pressScale: 0.92))

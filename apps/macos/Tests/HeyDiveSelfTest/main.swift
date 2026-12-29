@@ -73,6 +73,7 @@ private func runAllTests() {
 
 runAllTests()
 runSequencerTests(expect)
+runUpdaterTests(expect)
 runVoiceTimelineTests(expect)
 if failed > 0 {
     fputs("HeyDiveSelfTest FAILED: \(failed) failed, \(passed) passed\n", stderr)
