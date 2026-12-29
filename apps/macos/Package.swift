@@ -54,8 +54,13 @@ let package = Package(
         ),
         .executableTarget(
             name: "HeyDiveSelfTest",
-            dependencies: ["HeyDiveCore"],
+            dependencies: ["HeyDiveCore", "HeyDiveMediaTransport"],
             path: "Tests/HeyDiveSelfTest"
+        ),
+        .executableTarget(
+            name: "HeyDiveLatencyBench",
+            dependencies: ["HeyDiveMediaTransport"],
+            path: "Tests/HeyDiveLatencyBench"
         )
     ]
 )

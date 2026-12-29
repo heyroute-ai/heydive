@@ -1,4 +1,5 @@
 use crate::overlay::{OverlayColor, OverlayController, OverlayShapeKind, OverlayStroke};
+use crate::sequencer::CancelToken;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -208,7 +209,8 @@ impl WindowsInputEngine {
         }
     }
 
-    fn wait_out_courtesy_if_needed(&self) {
+    /// Returns `false` when the command was cancelled while waiting.
+    fn wait_out_courtesy_if_needed(&self, token: &CancelToken) -> bool {
         let rem = self
             .courtesy
             .lock()
@@ -221,9 +223,10 @@ impl WindowsInputEngine {
                         f();
                     }
                 }
-                thread::sleep(d.min(Duration::from_millis(COURTESY_QUIET_MS)));
+                return token.sleep(d.min(Duration::from_millis(COURTESY_QUIET_MS)));
             }
         }
+        !token.is_cancelled()
     }
 
     fn check_high_risk_foreground(&self) -> Option<String> {
@@ -436,6 +439,12 @@ impl WindowsInputEngine {
         }
     }
 
+    pub fn is_canvas_clear_type(ctype: &str) -> bool {
+        matches!(ctype, "computer.annotations.clear" | "computer.clear")
+    }
+
+    /// Runs one command to completion, or until `token` is cancelled. A cancelled drag or click
+    /// still lets go of what it pressed.
     pub fn execute_input_command(
         &self,
         cmd: &Value,
@@ -443,6 +452,7 @@ impl WindowsInputEngine {
         vh: u32,
         overlay: &OverlayController,
         allow_input: bool,
+        token: &CancelToken,
     ) -> bool {
         let ctype = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -454,7 +464,7 @@ impl WindowsInputEngine {
             };
             let clamped = sec.clamp(0.0, 3.0);
             if clamped > 0.0 {
-                thread::sleep(Duration::from_secs_f32(clamped));
+                token.sleep(Duration::from_secs_f32(clamped));
             }
             return true;
         }
@@ -474,7 +484,9 @@ impl WindowsInputEngine {
             return true;
         }
 
-        self.wait_out_courtesy_if_needed();
+        if !self.wait_out_courtesy_if_needed(token) {
+            return false;
+        }
 
         if matches!(
             ctype,
@@ -590,6 +602,9 @@ impl WindowsInputEngine {
                     ok &= send_vk(vk, true);
                 }
                 for _ in 0..clicks {
+                    if token.is_cancelled() {
+                        break;
+                    }
                     ok &= send_mouse_button(&btn, true);
                     thread::sleep(Duration::from_millis(16));
                     ok &= send_mouse_button(&btn, false);
@@ -637,6 +652,9 @@ impl WindowsInputEngine {
                         ok &= send_mouse_button("left", true);
                         thread::sleep(Duration::from_millis(18));
                         for &(px, py) in &pts[1..] {
+                            if token.is_cancelled() {
+                                break;
+                            }
                             ok &= send_mouse_move(px, py);
                             thread::sleep(Duration::from_millis(12));
                         }
@@ -664,6 +682,9 @@ impl WindowsInputEngine {
                 ok &= send_mouse_button("left", true);
                 thread::sleep(Duration::from_millis(20));
                 for step in 1..=8 {
+                    if token.is_cancelled() {
+                        break;
+                    }
                     let t = step as f32 / 8.0;
                     ok &= send_mouse_move(p0.0 + (p1.0 - p0.0) * t, p0.1 + (p1.1 - p0.1) * t);
                     thread::sleep(Duration::from_millis(10));
@@ -685,7 +706,7 @@ impl WindowsInputEngine {
             "computer.text" => {
                 overlay.fade_out_for_desktop_action();
                 if let Some(text) = cmd.get("text").and_then(|v| v.as_str()) {
-                    return send_unicode_text(text);
+                    return send_unicode_text(text, token);
                 }
                 true
             }
@@ -718,7 +739,7 @@ impl WindowsInputEngine {
                     return press_vk_chord(vk, &mod_vks);
                 }
                 if raw_key.chars().count() == 1 {
-                    return send_unicode_text(raw_key);
+                    return send_unicode_text(raw_key, token);
                 }
                 false
             }
@@ -1118,13 +1139,16 @@ fn press_vk_chord(vk: u16, mod_vks: &[u16]) -> bool {
 }
 
 #[cfg(windows)]
-fn send_unicode_text(text: &str) -> bool {
+fn send_unicode_text(text: &str, token: &CancelToken) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         VIRTUAL_KEY,
     };
 
     for ch in text.chars() {
+        if token.is_cancelled() {
+            return false;
+        }
         if ch == '\n' || ch == '\r' {
             if !press_vk_chord(0x0D, &[]) {
                 return false;
@@ -1176,7 +1200,7 @@ fn send_unicode_text(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn send_unicode_text(_text: &str) -> bool {
+fn send_unicode_text(_text: &str, _token: &CancelToken) -> bool {
     true
 }
 

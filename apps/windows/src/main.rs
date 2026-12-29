@@ -8,6 +8,8 @@ pub mod dictation;
 pub mod input;
 pub mod logger;
 pub mod overlay;
+pub mod playout;
+pub mod sequencer;
 pub mod transport;
 pub mod video;
 

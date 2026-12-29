@@ -24,7 +24,19 @@ Exact endpoint paths and failover order live in the client transports: `apps/mac
 - Switching target monitors updates the capture filter on the existing video track (or requests an immediate encoder keyframe) **without** tearing down the WebRTC signaling session.
 - Outbound frames optionally composite a high-contrast cursor indicator (`Composite Cursor`) plus monotonic frame metadata (`frame_time`, `rtt_s`, `held_modifiers`).
 
-### 1.3 End-to-End Latency Telemetry
+### 1.3 Keeping Picture, Speech, Captions and Actions Together
+Rules both clients follow; the tests named below guard them.
+
+- **Screen**: only the newest frame is ever kept, and the last change before the screen goes still is always sent. macOS pushes raw NV12 frames into the media engine (`FrameChannel`), with no image codec, polling or fixed capture tick in between. Windows keeps a skipped change pending until the next frame slot (`FrameGate`), and paces packets faster only while the receiver reports a loss-free path.
+- **Speech**: never dropped. After a network stall the playout buffer catches up by skipping silence and splicing out single pitch periods (`VoiceTimelineCore.swift`, `playout.rs`: same rules, keep them in step).
+- **Captions**: an assistant caption belongs to the audio position reached when its text arrived, and is shown when playback gets there. The provider sends no finer timing. When speech arrives over WebRTC the jitter buffer delay is used instead.
+- **Interruption**: speech stops, captions are cleared, late frames and texts of the interrupted reply are ignored, and annotations that have not started are dropped. Mouse and keyboard steps go on unless the provider cancels them.
+- **Commands**: batches run strictly in arrival order (`CommandSequencer`). An emergency stop or `computer.stop` interrupts even a running wait, drag or typing, and held keys are released last.
+- **Annotations are not delayed to match speech**: commands carry no timestamp that ties them to a word, so any added delay would be a guess.
+
+Local logs carry `session.latency` / `video.stats` (numbers only) every 10 seconds and `queued_ms` / `done_ms` per command batch. Benches: see `AGENTS.md`.
+
+### 1.4 End-to-End Latency Telemetry
 Every session tracks monotonic and NTP-aligned milestones:
 - `observed_at_ntp_ms` & `input_video_capture_ntp_ms`
 - `offer_to_data_channel_open_ms`
@@ -58,7 +70,7 @@ Every session tracks monotonic and NTP-aligned milestones:
   - `computer.safety.started` / `computer.safety.finished`: Triggers or clears the interactive safety approval banner in `HeyDiveCapsuleUI`.
 - **Client → Server**:
   - `input.text.append`: `{ event_id, type, text, source: "typed" | "spoken_summary", submission_id }`.
-  - `computer.command.results`: `{ event_id, type, results: [{ command_id, status: "succeeded" | "failed", code?, timestamp }], held_modifiers }`.
+  - `computer.command.results`: `{ event_id, type, results: [{ command_id, status: "succeeded" | "failed", code?, timestamp }], held_modifiers }`. `code` is `execution_failed` or `cancelled`.
   - `telemetry.report`: Periodic RTT, available TX bitrate, frame drop, and latency breakdown.
 
 ### 3.2 Desktop Execution Commands

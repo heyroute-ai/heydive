@@ -1,18 +1,13 @@
 import CoreGraphics
-import CoreImage
 import CoreMedia
+import CoreVideo
 import Foundation
-import ImageIO
 import ScreenCaptureKit
-import UniformTypeIdentifiers
 
 public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private let lock = NSLock()
-    private var latestJPEG: Data = Data()
-    private var latestSeq: UInt64 = 0
-    private var isEncodingFrame = false
+    private var seq: UInt32 = 0
+    let frames = FrameChannel()
     public private(set) var captureWidth: Int = 1280
     public private(set) var captureHeight: Int = 800
     public var onStreamStopped: ((Error) -> Void)?
@@ -20,22 +15,6 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
 
     public override init() {
         super.init()
-    }
-
-    public func currentFrameJPEG() -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return latestJPEG
-    }
-
-    /// Returns `(jpegData, seq)` if a newer frame exists than `sinceSeq`; otherwise `(nil, currentSeq)`.
-    public func latestFrameIfNewer(than sinceSeq: UInt64) -> (Data?, UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        if latestSeq == 0 || latestSeq == sinceSeq || latestJPEG.isEmpty {
-            return (nil, latestSeq)
-        }
-        return (latestJPEG, latestSeq)
     }
 
     public func startCapture(maxLongEdge: Double = 1280.0, fps: Int32 = 15) async throws {
@@ -62,15 +41,11 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
         cfg.height = targetH
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(1, fps))
         cfg.showsCursor = true
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        // NV12 is what the video encoder consumes, so no colour conversion happens on our side.
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         // Keep queueDepth minimal so ScreenCaptureKit never builds up stale frame backlog.
         cfg.queueDepth = 2
-
-        lock.withLock {
-            latestJPEG = Data()
-            latestSeq = 0
-            isEncodingFrame = false
-        }
 
         let sc = SCStream(filter: filter, configuration: cfg, delegate: self)
         try sc.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -83,6 +58,7 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
             stream = nil
             try? await s.stopCapture()
         }
+        frames.reset()
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -95,35 +71,47 @@ public final class NativeScreenCapturer: NSObject, SCStreamOutput, SCStreamDeleg
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        ingest(pixelBuffer)
+    }
 
-        // Drop intermediate frames if a previous encode is still in flight so we always encode the freshest frame.
-        lock.lock()
-        if isEncodingFrame {
-            lock.unlock()
-            return
+    /// Packs one NV12 screen image and hands it to the media engine. The buffer is copied right away
+    /// so ScreenCaptureKit gets it back and never stalls on our side.
+    public func ingest(_ pixelBuffer: CVPixelBuffer) {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) == 2 else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let width = CVPixelBufferGetWidth(pixelBuffer) & ~1
+        let height = CVPixelBufferGetHeight(pixelBuffer) & ~1
+        guard width > 0, height > 0,
+              let luma = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0),
+              let chroma = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) else { return }
+
+        seq &+= 1
+        if seq == 0 { seq = 1 }
+        let header = PackedFrame.headerBytes
+        var bytes = Data(count: header + width * height * 3 / 2)
+        bytes.withUnsafeMutableBytes { raw in
+            raw.storeBytes(of: UInt32(width).littleEndian, toByteOffset: 0, as: UInt32.self)
+            raw.storeBytes(of: UInt32(height).littleEndian, toByteOffset: 4, as: UInt32.self)
+            raw.storeBytes(of: (Date().timeIntervalSince1970 * 1000).bitPattern.littleEndian, toByteOffset: 8, as: UInt64.self)
+            raw.storeBytes(of: seq.littleEndian, toByteOffset: 16, as: UInt32.self)
+            let out = raw.baseAddress! + header
+            let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            for y in 0..<height {
+                memcpy(out + y * width, luma + y * lumaStride, width)
+            }
+            let chromaOut = out + width * height
+            let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            for y in 0..<(height / 2) {
+                memcpy(chromaOut + y * width, chroma + y * chromaStride, width)
+            }
         }
-        isEncodingFrame = true
-        lock.unlock()
+        frames.publish(PackedFrame(seq: seq, bytes: bytes))
+    }
 
-        defer {
-            lock.lock()
-            isEncodingFrame = false
-            lock.unlock()
-        }
-
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let rect = CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
-        guard let cgImage = ciContext.createCGImage(ciImage, from: rect) else { return }
-
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.62]
-        CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return }
-
-        lock.lock()
-        latestJPEG = data as Data
-        latestSeq &+= 1
-        lock.unlock()
+    /// Fixes the advertised frame size when frames are fed through `ingest` instead of a live display.
+    public func configureSyntheticSource(width: Int, height: Int) {
+        captureWidth = width
+        captureHeight = height
     }
 }

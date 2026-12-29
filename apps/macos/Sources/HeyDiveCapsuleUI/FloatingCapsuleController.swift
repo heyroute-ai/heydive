@@ -77,6 +77,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
     private var connectAttemptSeq: UInt64 = 0
     private var isMicMuted = false
     private var allowInputControl = true
+    private let commandSequencer = CommandSequencer()
     private var guardHighRiskApps = true
     private var screenCaptureVerified = false
     private var activeSessionId = ""
@@ -669,6 +670,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 self.dictationSessionGen = self.transcriptCommitter.beginNewSession()
                 self.dictationHadProgressiveChunks = false
                 try self.dictationRecorder.startRecording()
+                VoiceDictationRecorder.warmUpConnection(
+                    endpoint: HeyDiveConfigStore.fallbackEndpoints(primary: HeyDiveConfigStore.loadEndpoint()).first
+                )
                 self.dictationStartUptime = ProcessInfo.processInfo.systemUptime
                 self.islandVM.elapsedSeconds = 0
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.79)) {
@@ -767,6 +771,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         let apiKey = HeyDiveConfigStore.loadAPIKey()
         let contextPrompt = transcriptCommitter.recentContextPrompt(maxChars: 80)
 
+        let submittedAt = ProcessInfo.processInfo.systemUptime
         Task {
             let transcribeRes = await VoiceDictationRecorder.transcribe(
                 wavData: wavData,
@@ -774,6 +779,11 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 apiKey: apiKey,
                 prompt: contextPrompt
             )
+            HeyDiveLogger.info("dictation.latency", fields: [
+                "seq": seq,
+                "audio_sec": String(format: "%.2f", durationSec),
+                "transcribe_ms": Int((ProcessInfo.processInfo.systemUptime - submittedAt) * 1000)
+            ])
             await MainActor.run {
                 guard generation == self.dictationSessionGen else { return }
                 switch transcribeRes {
@@ -969,6 +979,9 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         }
         allowInputControl = enabled
         islandVM.allowInputControl = enabled
+        if !enabled {
+            commandSequencer.cancel { _, type, _ in !MacInputEngine.isCanvasCommandType(type) }
+        }
         HeyDiveLogger.info("policy.allow_input_toggled", fields: ["enabled": enabled])
     }
 
@@ -1230,7 +1243,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
         isConnecting = false
         isConnected = false
         islandVM.audioLevel = 0
-        inputEngine.releaseAll()
+        let engine = inputEngine
+        commandSequencer.cancelAll { engine.releaseAll() }
         withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
             islandVM.isConnecting = false
             islandVM.isConnected = false
@@ -1437,6 +1451,18 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             if captionsEnabled && (isConnected || isConnecting) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 captionStripPanel?.updateCaption(role: role, text: text, anchorFrame: currentVisibleIslandFrame())
             }
+        case .transcriptCleared:
+            captionStripPanel?.hideImmediately()
+        case .bargeIn:
+            // The user talked over the reply: annotations that were still waiting belong to speech
+            // nobody will hear. Mouse and keyboard steps go on; the provider cancels those itself.
+            commandSequencer.cancel { _, type, started in
+                !started && MacInputEngine.isCanvasCommandType(type) && !MacInputEngine.isCanvasClearType(type)
+            }
+        case let .metrics(values):
+            HeyDiveLogger.info("session.latency", fields: values.reduce(into: ["session_id": activeSessionId]) { fields, item in
+                fields[item.key] = String(format: "%.1f", item.value)
+            })
         case let .voicePreviewState(voice, playing):
             previewingVoice = playing ? voice : nil
             islandVM.previewingVoice = previewingVoice
@@ -1475,50 +1501,76 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             Task { await capturer.stopCapture() }
             resetSessionUIState()
             showTemporaryStatus(short, duration: 2.6)
-        case let .commands(updates, vw, vh, baseUs):
-            let allowInput = allowInputControl
-            let canvasRef = overlayPanel.canvas
-            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-                guard let self = self else { return }
-                var results: [[String: Any]] = []
-                var cmdTypes: [String] = []
-                var okCount = 0
-                var shouldHangup = false
-                for u in updates {
-                    guard let cid = u["command_id"] as? String,
-                          let cmd = u["command"] as? [String: Any] else { continue }
-                    let ctype = (cmd["type"] as? String) ?? ""
-                    cmdTypes.append(ctype)
-                    if ctype == "computer.hangup" || ctype == "computer.stop" {
-                        shouldHangup = true
-                        okCount += 1
-                        results.append(["command_id": cid, "status": "succeeded", "timestamp": baseUs])
-                        break
-                    }
-                    var ok = true
-                    if MacInputEngine.isCanvasCommandType(ctype) {
-                        DispatchQueue.main.sync {
-                            ok = self.inputEngine.executeCanvasCommand(cmd: cmd, vw: vw, vh: vh, overlay: canvasRef)
-                        }
-                    } else {
-                        ok = self.inputEngine.executeInputCommand(cmd: cmd, vw: vw, vh: vh, overlay: canvasRef, allowInput: allowInput)
-                    }
-                    if ok { okCount += 1 }
-                    var item: [String: Any] = ["command_id": cid, "status": ok ? "succeeded" : "failed", "timestamp": baseUs]
-                    if !ok { item["code"] = "execution_failed" }
-                    results.append(item)
+        case let .commands(updates, cancelledIds, vw, vh, baseUs):
+            if !cancelledIds.isEmpty {
+                let ids = Set(cancelledIds)
+                commandSequencer.cancel { id, _, _ in ids.contains(id) }
+            }
+            runCommands(updates, vw: vw, vh: vh, baseUs: baseUs)
+        }
+    }
+
+    private func runCommands(_ updates: [[String: Any]], vw: CGFloat, vh: CGFloat, baseUs: Int64) {
+        var batch: [CommandSequencer.Command] = []
+        var endsSession = false
+        for update in updates {
+            guard let id = update["command_id"] as? String,
+                  let payload = update["command"] as? [String: Any] else { continue }
+            let type = (payload["type"] as? String) ?? ""
+            batch.append(.init(id: id, type: type, payload: payload))
+            if type == "computer.stop" {
+                // "Stop" must not wait behind whatever is still queued or sleeping.
+                commandSequencer.cancel { _, _, _ in true }
+            }
+            if type == "computer.stop" || type == "computer.hangup" {
+                endsSession = true
+                break
+            }
+        }
+        guard !batch.isEmpty else { return }
+
+        let arrivedAt = ProcessInfo.processInfo.systemUptime
+        let canvas = overlayPanel.canvas
+        let engine = inputEngine
+        let allowInput = allowInputControl
+        let sessionId = activeSessionId
+        commandSequencer.submit(batch) { command in
+            if command.type == "computer.hangup" || command.type == "computer.stop" { return true }
+            if MacInputEngine.isCanvasCommandType(command.type) {
+                return DispatchQueue.main.sync {
+                    !command.token.isCancelled
+                        && engine.executeCanvasCommand(cmd: command.payload, vw: vw, vh: vh, overlay: canvas)
                 }
-                HeyDiveLogger.info("session.commands", fields: [
-                    "session_id": self.activeSessionId,
-                    "count": results.count,
-                    "ok": okCount,
-                    "types": cmdTypes.joined(separator: ",")
-                ])
-                let held = self.inputEngine.activeModifiersList
-                DispatchQueue.main.async {
-                    self.transport.acknowledgeCommands(results: results, heldModifiers: held)
-                    if shouldHangup { self.emergencyStop(reason: "remote_hangup") }
+            }
+            return engine.executeInputCommand(
+                cmd: command.payload, vw: vw, vh: vh, overlay: canvas, allowInput: allowInput, token: command.token
+            )
+        } completion: { [weak self] results in
+            HeyDiveLogger.info("session.commands", fields: [
+                "session_id": sessionId,
+                "count": results.count,
+                "ok": results.filter { $0.outcome == .succeeded }.count,
+                "cancelled": results.filter { $0.outcome == .cancelled }.count,
+                "types": results.map(\.type).joined(separator: ","),
+                "queued_ms": Int(results.first?.queuedMs ?? 0),
+                "done_ms": Int((ProcessInfo.processInfo.systemUptime - arrivedAt) * 1000)
+            ])
+            let acks = results.map { result -> [String: Any] in
+                var item: [String: Any] = [
+                    "command_id": result.id,
+                    "status": result.outcome == .succeeded ? "succeeded" : "failed",
+                    "timestamp": baseUs
+                ]
+                if result.outcome != .succeeded {
+                    item["code"] = result.outcome == .cancelled ? "cancelled" : "execution_failed"
                 }
+                return item
+            }
+            let held = engine.activeModifiersList
+            DispatchQueue.main.async {
+                guard let self = self, self.activeSessionId == sessionId else { return }
+                self.transport.acknowledgeCommands(results: acks, heldModifiers: held)
+                if endsSession { self.emergencyStop(reason: "remote_hangup") }
             }
         }
     }

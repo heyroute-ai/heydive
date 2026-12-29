@@ -87,15 +87,17 @@ public final class MacInputEngine {
         }
     }
 
-    private func waitOutHumanQuietPeriodIfNeeded() {
+    /// Returns `false` when the command was cancelled while waiting.
+    private func waitOutHumanQuietPeriodIfNeeded(_ token: CancelToken) -> Bool {
         stateLock.lock()
         let remaining = humanQuietUntil - ProcessInfo.processInfo.systemUptime
         stateLock.unlock()
         if remaining > 0.02 {
             let clamped = min(1.2, remaining)
             onCourtesyYield?(clamped)
-            Thread.sleep(forTimeInterval: clamped)
+            return token.sleep(clamped)
         }
+        return !token.isCancelled
     }
 
     public func releaseAll() {
@@ -257,9 +259,10 @@ public final class MacInputEngine {
         }
     }
 
-    private func typeUnicode(_ text: String) {
+    private func typeUnicode(_ text: String, _ token: CancelToken) {
         let src = CGEventSource(stateID: .hidSystemState)
         for ch in text {
+            if token.isCancelled { return }
             if ch == "\n" || ch == "\r" { pressKey(36); continue }
             if ch == "\t" { pressKey(48); continue }
             let utf16 = Array(String(ch).utf16)
@@ -368,6 +371,10 @@ public final class MacInputEngine {
         }
     }
 
+    public static func isCanvasClearType(_ ctype: String) -> Bool {
+        ctype == "computer.annotations.clear" || ctype == "computer.clear"
+    }
+
     public static func isCanvasCommandType(_ ctype: String) -> Bool {
         switch ctype {
         case "computer.ink", "computer.annotations.clear", "computer.clear",
@@ -378,13 +385,15 @@ public final class MacInputEngine {
         }
     }
 
-    public func executeInputCommand(cmd: [String: Any], vw: CGFloat, vh: CGFloat, overlay: AnnotationCanvasView?, allowInput: Bool) -> Bool {
+    /// Runs one command to completion, or until `token` is cancelled. A cancelled drag still lets go
+    /// of the mouse button.
+    public func executeInputCommand(cmd: [String: Any], vw: CGFloat, vh: CGFloat, overlay: AnnotationCanvasView?, allowInput: Bool, token: CancelToken) -> Bool {
         let ctype = (cmd["type"] as? String) ?? ""
 
         if ctype == "computer.sleep" || ctype == "computer.wait" {
             let sec = cmd["seconds"] != nil ? toNum(cmd["seconds"]) : (toNum(cmd["ms"], fallback: 32) / 1000.0)
             let clamped = max(0, min(3.0, Double(sec)))
-            if clamped > 0 { Thread.sleep(forTimeInterval: clamped) }
+            if clamped > 0 { token.sleep(clamped) }
             return true
         }
 
@@ -401,7 +410,7 @@ public final class MacInputEngine {
             return false
         }
 
-        waitOutHumanQuietPeriodIfNeeded()
+        guard waitOutHumanQuietPeriodIfNeeded(token) else { return false }
 
         // Guard keyboard/text/click injection into high-risk apps (password managers & terminals) when safety guard is enabled
         if ["computer.text", "computer.press", "computer.hotkey", "computer.key", "computer.key_hold", "computer.click"].contains(ctype),
@@ -476,7 +485,7 @@ public final class MacInputEngine {
                     overlay.showClickRipple(at: pt)
                 }
             }
-            for i in 1...clicks {
+            for i in 1...clicks where !token.isCancelled {
                 postMouse(downType, at: pt, button: btn, clicks: i, flags: fl)
                 usleep(16_000)
                 postMouse(upType, at: pt, button: btn, clicks: i, flags: fl)
@@ -504,12 +513,14 @@ public final class MacInputEngine {
                 CGWarpMouseCursorPosition(pts[0])
                 postMouse(.leftMouseDown, at: pts[0], clicks: 1)
                 usleep(18_000)
-                for p in pts.dropFirst() {
+                var end = pts[0]
+                for p in pts.dropFirst() where !token.isCancelled {
+                    end = p
                     CGWarpMouseCursorPosition(p)
                     postMouse(.leftMouseDragged, at: p, clicks: 1)
                     usleep(14_000)
                 }
-                postMouse(.leftMouseUp, at: pts.last!, clicks: 1)
+                postMouse(.leftMouseUp, at: end, clicks: 1)
                 return true
             }
             let p0 = mapPoint(x: toNum(cmd["start_x"] ?? cmd["x"]), y: toNum(cmd["start_y"] ?? cmd["y"]), vw: vw, vh: vh)
@@ -542,7 +553,7 @@ public final class MacInputEngine {
         }
 
         if ctype == "computer.text" {
-            if let text = cmd["text"] as? String { typeUnicode(text) }
+            if let text = cmd["text"] as? String { typeUnicode(text, token) }
             return true
         }
 
@@ -569,7 +580,7 @@ public final class MacInputEngine {
                 return true
             }
             if !rawKey.isEmpty && rawKey.count == 1 {
-                typeUnicode(rawKey)
+                typeUnicode(rawKey, token)
                 return true
             }
             return false

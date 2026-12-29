@@ -4,12 +4,12 @@ import HeyDiveCore
 private var passed = 0
 private var failed = 0
 
-private func expect(_ cond: Bool, _ msg: String, file: String = #fileID, line: Int = #line) {
+private func expect(_ cond: Bool, _ msg: String) {
     if cond {
         passed += 1
     } else {
         failed += 1
-        fputs("FAIL [\(file):\(line)] \(msg)\n", stderr)
+        fputs("FAIL \(msg)\n", stderr)
     }
 }
 
@@ -72,6 +72,8 @@ private func runAllTests() {
 }
 
 runAllTests()
+runSequencerTests(expect)
+runVoiceTimelineTests(expect)
 if failed > 0 {
     fputs("HeyDiveSelfTest FAILED: \(failed) failed, \(passed) passed\n", stderr)
     exit(1)
