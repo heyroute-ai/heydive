@@ -4,8 +4,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const DICTATION_SAMPLE_RATE: u32 = 16_000;
@@ -527,6 +527,30 @@ pub fn build_transcription_multipart(
     body
 }
 
+/// One client for the whole process, so its connections are reused between uploads.
+fn http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("HTTP 客户端初始化失败: {}", e))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
+/// Opens the HTTPS connection while the user is still talking, so the upload does not have to wait
+/// for the TCP and TLS handshakes. Carries no credentials.
+fn warm_up_connection(rt: &tokio::runtime::Handle, endpoint: Option<&String>) {
+    let (Some(url), Ok(client)) = (endpoint.cloned(), http_client()) else {
+        return;
+    };
+    rt.spawn(async move {
+        let _ = client.head(url).send().await;
+    });
+}
+
 /// Upload WAV audio to `{endpoint}/v1/audio/transcriptions` with automatic model fallback
 /// (`gpt-4o-mini-transcribe` -> `whisper-1`) and multi-endpoint failover.
 pub async fn transcribe_wav(
@@ -536,10 +560,7 @@ pub async fn transcribe_wav(
     language: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| format!("HTTP 客户端初始化失败: {}", e))?;
+    let client = http_client()?;
 
     let models = ["gpt-4o-mini-transcribe", "whisper-1"];
     let user_agent = format!("HeyDive/{} (Windows)", config::VERSION);
@@ -826,6 +847,7 @@ impl DictationController {
             }),
         )?;
 
+        warm_up_connection(&rt, endpoints.first());
         self.recorder = Some(recorder);
         self.is_recording.store(true, Ordering::Relaxed);
         on_event(DictationEvent::Started);
@@ -918,7 +940,15 @@ fn spawn_transcribe_and_commit(
     on_event: Arc<dyn Fn(DictationEvent) + Send + Sync>,
 ) {
     rt.spawn(async move {
+        let submitted = Instant::now();
         let res = transcribe_wav(wav, &endpoints, &api_key, "zh", &prompt).await;
+        logger::info(
+            "dictation.latency",
+            &[
+                ("seq", &seq.to_string()),
+                ("transcribe_ms", &submitted.elapsed().as_millis().to_string()),
+            ],
+        );
         let (ready_chunks, in_flight, is_current_gen, err_msg) = match res {
             Ok(txt) => {
                 let mut c = committer.lock().unwrap_or_else(|e| e.into_inner());

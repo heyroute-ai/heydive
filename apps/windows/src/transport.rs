@@ -1,5 +1,5 @@
 use crate::audio::AudioPipeline;
-use crate::capture::ScreenCapturePipeline;
+use crate::capture::{percentile, ScreenCapturePipeline};
 use crate::config;
 use crate::logger;
 use crate::video::{self, VideoControl};
@@ -79,6 +79,8 @@ pub enum TransportEvent {
     Error(String),
     Commands {
         updates: Vec<Value>,
+        /// Ids the provider withdrew before they ran.
+        cancelled: Vec<String>,
         video_width: u32,
         video_height: u32,
         elapsed_us: i64,
@@ -465,6 +467,11 @@ async fn run_voice_ws_session(
 
     let mut session_id = String::new();
     let b64 = base64::engine::general_purpose::STANDARD;
+    // Frames of a reply the user interrupted can still be in flight; they must not be played.
+    let mut current_reply = String::new();
+    let mut interrupted_reply = String::new();
+    let mut stats_timer = tokio::time::interval(Duration::from_secs(10));
+    let mut buffered_ms: Vec<f64> = Vec::new();
 
     loop {
         tokio::select! {
@@ -489,6 +496,9 @@ async fn run_voice_ws_session(
                     }
                     Some(SessionControl::AckCommands { .. }) => {}
                 }
+            }
+            _ = stats_timer.tick() => {
+                log_playback_stats(&audio, &mut buffered_ms, &session_id);
             }
             mic_opt = mic_rx.recv() => {
                 let Some(chunk) = mic_opt else { continue };
@@ -519,6 +529,14 @@ async fn run_voice_ws_session(
                         emit(TransportEvent::Ready);
                     }
                     "response.audio.delta" | "response.output_audio.delta" => {
+                        let reply = val.get("response_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !reply.is_empty() && reply == interrupted_reply {
+                            continue;
+                        }
+                        if reply != current_reply {
+                            current_reply = reply.to_string();
+                        }
+                        buffered_ms.push(audio.playback_stats().0);
                         let raw_b64 = val
                             .get("delta")
                             .or_else(|| val.get("audio"))
@@ -532,6 +550,7 @@ async fn run_voice_ws_session(
                         audio.flush_playback_buffer();
                     }
                     "input_audio_buffer.speech_started" => {
+                        interrupted_reply = std::mem::take(&mut current_reply);
                         audio.clear_playback_buffer();
                         emit(TransportEvent::AudioClear);
                     }
@@ -890,9 +909,17 @@ async fn run_session(
             if mime.contains("opus") {
                 logger::info("media.remote_audio_track", &[("mime", &mime)]);
                 tokio::spawn(async move {
+                    let mut buffered_ms = Vec::new();
+                    let mut reported = Instant::now();
                     while let Ok((rtp, _)) = track.read_rtp().await {
-                        if !rtp.payload.is_empty() {
-                            audio.push_remote_opus(&rtp.payload);
+                        if rtp.payload.is_empty() {
+                            continue;
+                        }
+                        buffered_ms.push(audio.playback_stats().0);
+                        audio.push_remote_opus(&rtp.payload);
+                        if reported.elapsed() >= Duration::from_secs(10) {
+                            reported = Instant::now();
+                            log_playback_stats(&audio, &mut buffered_ms, "");
                         }
                     }
                 });
@@ -1090,6 +1117,7 @@ async fn run_session(
                             return;
                         };
                         let mut updates = Vec::new();
+                        let mut cancelled = Vec::new();
                         if let Ok(mut seen) = seen_ref.lock() {
                             for u in arr {
                                 let op = u.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -1098,16 +1126,20 @@ async fn run_session(
                                 if op == "ready" && !cid.is_empty() && seen.insert(cid.to_string())
                                 {
                                     updates.push(u.clone());
+                                } else if op == "cancelled" && !cid.is_empty() {
+                                    seen.insert(cid.to_string());
+                                    cancelled.push(cid.to_string());
                                 }
                             }
                         }
-                        if !updates.is_empty() {
+                        if !updates.is_empty() || !cancelled.is_empty() {
                             let elapsed_us = start_ref
                                 .lock()
                                 .map(|s| s.elapsed().as_micros() as i64)
                                 .unwrap_or(0);
                             emit_dc(TransportEvent::Commands {
                                 updates,
+                                cancelled,
                                 video_width: cap_w,
                                 video_height: cap_h,
                                 elapsed_us,
@@ -1780,6 +1812,27 @@ fn is_transport_failure(event: &TransportEvent) -> bool {
         }
         _ => false,
     }
+}
+
+/// Speech playback health for the last interval. Numbers only.
+fn log_playback_stats(audio: &AudioPipeline, buffered_ms: &mut Vec<f64>, session_id: &str) {
+    if buffered_ms.is_empty() {
+        return;
+    }
+    let (_, stats) = audio.playback_stats();
+    let samples = std::mem::take(buffered_ms);
+    logger::info(
+        "session.latency",
+        &[
+            ("session_id", session_id),
+            ("voice_buffer_ms_p50", &format!("{:.0}", percentile(&samples, 0.5))),
+            ("voice_buffer_ms_p95", &format!("{:.0}", percentile(&samples, 0.95))),
+            ("voice_underruns", &stats.underruns.to_string()),
+            ("voice_dropped_ms", &format!("{:.0}", stats.dropped_ms)),
+            ("voice_compressed_ms", &format!("{:.0}", stats.compressed_ms)),
+            ("voice_silence_skipped_ms", &format!("{:.0}", stats.silence_skipped_ms)),
+        ],
+    );
 }
 
 /// Aggregate STUN counters tell apart "nothing went out", "nothing came back" and a local fault.

@@ -153,6 +153,15 @@ public final class VoiceDictationRecorder {
         }
     }
 
+    /// Opens the HTTPS connection while the user is still talking, so the upload does not have to
+    /// wait for the TCP and TLS handshakes. Carries no credentials.
+    public static func warmUpConnection(endpoint: String?) {
+        guard let endpoint = endpoint, let url = URL(string: endpoint) else { return }
+        var req = URLRequest(url: url, timeoutInterval: 5)
+        req.httpMethod = "HEAD"
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
     public static func transcribe(
         wavData: Data,
         endpoints: [String],

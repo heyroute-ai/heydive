@@ -23,12 +23,71 @@ impl Default for CaptureSpec {
     fn default() -> Self {
         Self {
             max_long_edge: 1280,
-            target_fps: 10,
+            target_fps: 15,
             idle_fps: 3,
             composite_cursor: true,
             bitrate_bps: 1_200_000,
         }
     }
+}
+
+/// How soon to retry when the encoder's rate control skipped a frame.
+const SKIPPED_FRAME_RETRY: Duration = Duration::from_millis(30);
+
+/// Decides when a captured picture is encoded.
+///
+/// A picture that arrives before the frame interval is over stays pending until it is, so the last
+/// change before the screen goes still is never left waiting for the slow idle refresh.
+struct FrameGate {
+    active: Duration,
+    idle: Duration,
+    last_sent: Instant,
+    retry_at: Instant,
+    /// When the oldest change that has not been sent yet was captured.
+    pending_since: Option<Instant>,
+}
+
+impl FrameGate {
+    fn new(active: Duration, idle: Duration, now: Instant) -> Self {
+        Self {
+            active,
+            idle,
+            last_sent: now.checked_sub(active).unwrap_or(now),
+            retry_at: now,
+            pending_since: None,
+        }
+    }
+
+    fn on_change(&mut self, now: Instant) {
+        self.pending_since.get_or_insert(now);
+    }
+
+    /// Time until the next frame should be encoded if nothing else changes.
+    fn wait(&self, now: Instant) -> Duration {
+        let interval = if self.pending_since.is_some() { self.active } else { self.idle };
+        (self.last_sent + interval)
+            .max(self.retry_at)
+            .saturating_duration_since(now)
+    }
+
+    fn on_skipped(&mut self, now: Instant) {
+        self.retry_at = now + SKIPPED_FRAME_RETRY;
+    }
+
+    /// Returns when the change this frame delivers was captured, if it delivers one.
+    fn on_sent(&mut self, now: Instant) -> Option<Instant> {
+        self.last_sent = now;
+        self.pending_since.take()
+    }
+}
+
+/// `values` need not be sorted. `NaN` when empty.
+pub fn percentile(values: &[f64], q: f64) -> f64 {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
+        .copied()
+        .unwrap_or(f64::NAN)
 }
 
 /// Compute even target capture dimensions preserving aspect ratio.
@@ -431,7 +490,8 @@ fn run_capture_loop(
     let active_interval = Duration::from_millis(1000 / spec.target_fps.max(1) as u64);
     let idle_interval = Duration::from_millis(1000 / spec.idle_fps.max(1) as u64);
     let started = Instant::now();
-    let mut last_send = started.checked_sub(active_interval).unwrap_or(started);
+    let mut gate = FrameGate::new(active_interval, idle_interval, started);
+    let (mut encode_ms, mut change_to_sent_ms) = (Vec::new(), Vec::new());
     let mut last_keyframe: Option<Instant> = None;
     let mut last_report = started;
     let mut last_dims: (u32, u32) = (target_w, target_h);
@@ -448,10 +508,13 @@ fn run_capture_loop(
         #[allow(unused_mut)]
         let mut got_new_frame = false;
 
+        // Sleep until something changes or the next frame is due, whichever comes first.
+        let wait = gate.wait(Instant::now()).min(Duration::from_millis(60));
+
         #[cfg(windows)]
         {
             if let Some(ref mut dup) = dxgi {
-                match dup.capture_frame(&mut bgra_buf, 60) {
+                match dup.capture_frame(&mut bgra_buf, wait.as_millis() as u32) {
                     Ok(true) => {
                         got_new_frame = true;
                         last_dims = (dup.width, dup.height);
@@ -459,12 +522,18 @@ fn run_capture_loop(
                     Ok(false) => {}
                     Err(()) => {
                         dxgi = DxgiDuplicator::new();
+                        if dxgi.is_none() {
+                            thread::sleep(Duration::from_millis(15));
+                        }
                     }
                 }
             }
             // Without desktop duplication GDI is the only source, so it has to be polled for
             // every frame; with it, GDI just provides the very first picture.
-            let poll_gdi = dxgi.is_none() && last_send.elapsed() >= active_interval;
+            if dxgi.is_none() {
+                thread::sleep(wait.min(Duration::from_millis(15)));
+            }
+            let poll_gdi = dxgi.is_none() && gate.last_sent.elapsed() >= active_interval;
             if !got_new_frame && (poll_gdi || bgra_buf.is_empty()) {
                 if let Some(d) = capture_gdi_fallback(&mut bgra_buf) {
                     got_new_frame = true;
@@ -473,12 +542,13 @@ fn run_capture_loop(
             }
         }
 
-        let elapsed = last_send.elapsed();
-        let should_encode = if got_new_frame {
-            elapsed >= active_interval
-        } else {
-            !bgra_buf.is_empty() && elapsed >= idle_interval
-        };
+        #[cfg(not(windows))]
+        thread::sleep(wait);
+
+        if got_new_frame {
+            gate.on_change(Instant::now());
+        }
+        let should_encode = !bgra_buf.is_empty() && gate.wait(Instant::now()).is_zero();
 
         let (sw, sh) = last_dims;
         if should_encode && bgra_buf.len() == sw as usize * sh as usize * 4 {
@@ -495,30 +565,43 @@ fn run_capture_loop(
             if control.take_keyframe_due(last_keyframe.map(|at| at.elapsed())) {
                 encoder.force_intra_frame();
             }
+            let encode_started = Instant::now();
             // Rate control needs real timestamps.
             let at = Timestamp::from_millis(started.elapsed().as_millis() as u64);
             if let Ok(bitstream) = encoder.encode_at(&yuv, at) {
                 let is_keyframe = matches!(bitstream.frame_type(), FrameType::IDR);
                 let nal_bytes = bitstream.to_vec();
-                if !nal_bytes.is_empty() {
-                    let since_previous = last_send.elapsed().min(Duration::from_secs(1));
-                    last_send = Instant::now();
+                encode_ms.push(encode_started.elapsed().as_secs_f64() * 1000.0);
+                if nal_bytes.is_empty() {
+                    gate.on_skipped(Instant::now());
+                } else {
+                    let since_previous = gate.last_sent.elapsed().min(Duration::from_secs(1));
+                    let now = Instant::now();
+                    let changed_at = gate.on_sent(now);
                     if is_keyframe {
-                        last_keyframe = Some(last_send);
+                        last_keyframe = Some(now);
                         keyframes += 1;
                     }
                     frames += 1;
                     bytes += nal_bytes.len() as u64;
-                    rt.block_on(sender.send(Bytes::from(nal_bytes), since_previous));
+                    let pace = control.pacing_bits_per_sec();
+                    rt.block_on(sender.send(Bytes::from(nal_bytes), since_previous, pace));
+                    if let Some(at) = changed_at {
+                        change_to_sent_ms.push(at.elapsed().as_secs_f64() * 1000.0);
+                    }
                 }
+            } else {
+                gate.on_skipped(Instant::now());
             }
-        } else {
+        } else if should_encode || bgra_buf.is_empty() {
+            // No usable picture yet; do not spin.
             thread::sleep(Duration::from_millis(15));
         }
 
         if last_report.elapsed() >= Duration::from_secs(10) {
             last_report = Instant::now();
             let (pli, nack) = control.feedback_counts();
+            let ms = |v: &[f64], q| format!("{:.0}", percentile(v, q));
             logger::info(
                 "video.stats",
                 &[
@@ -527,8 +610,15 @@ fn run_capture_loop(
                     ("bytes", &bytes.to_string()),
                     ("pli", &pli.to_string()),
                     ("nack", &nack.to_string()),
+                    ("encode_ms_p50", &ms(&encode_ms, 0.5)),
+                    ("encode_ms_p95", &ms(&encode_ms, 0.95)),
+                    ("change_to_sent_ms_p50", &ms(&change_to_sent_ms, 0.5)),
+                    ("change_to_sent_ms_p95", &ms(&change_to_sent_ms, 0.95)),
+                    ("pacing_kbps", &(control.pacing_bits_per_sec() / 1000).to_string()),
                 ],
             );
+            encode_ms.clear();
+            change_to_sent_ms.clear();
         }
     }
 }
@@ -546,5 +636,57 @@ mod tests {
 
         let (w2, h2) = compute_scaled_dimensions(1920, 1080, 1280);
         assert_eq!((w2, h2), (1280, 720));
+    }
+
+    /// Three quick changes, then a still screen. Returns how long the last change waited before it
+    /// was encoded, for many different spacings of the changes.
+    fn last_change_waits(active_ms: u64) -> Vec<f64> {
+        let ms = Duration::from_millis;
+        (41..=160u64)
+            .map(|last| {
+                let t0 = Instant::now();
+                let mut gate = FrameGate::new(ms(active_ms), ms(333), t0);
+                let changes = [0, 40, last];
+                let mut last_encoded_change = None;
+                (0..1000)
+                    .find(|&t| {
+                        let now = t0 + ms(t);
+                        if changes.contains(&t) {
+                            gate.on_change(now);
+                            last_encoded_change = Some(t);
+                        }
+                        if !gate.wait(now).is_zero() {
+                            return false;
+                        }
+                        gate.on_sent(now);
+                        last_encoded_change == Some(changes[2])
+                    })
+                    .map(|t| (t - changes[2]) as f64)
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_last_change_before_a_still_screen_is_sent_within_one_interval() {
+        let waits = last_change_waits(66);
+        println!(
+            "screen.last_change_wait p50={:.0}ms p95={:.0}ms",
+            percentile(&waits, 0.5),
+            percentile(&waits, 0.95)
+        );
+        assert!(waits.iter().all(|&w| w <= 66.0));
+    }
+
+    #[test]
+    fn test_skipped_frame_is_retried_soon_and_stays_pending() {
+        let t0 = Instant::now();
+        let mut gate = FrameGate::new(Duration::from_millis(66), Duration::from_millis(333), t0);
+        gate.on_change(t0);
+        assert!(gate.wait(t0).is_zero());
+        gate.on_skipped(t0);
+        assert_eq!(gate.wait(t0), SKIPPED_FRAME_RETRY);
+        assert_eq!(gate.on_sent(t0 + SKIPPED_FRAME_RETRY), Some(t0));
+        assert_eq!(gate.wait(t0 + SKIPPED_FRAME_RETRY), Duration::from_millis(333));
     }
 }

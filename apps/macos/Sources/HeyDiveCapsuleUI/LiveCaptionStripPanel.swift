@@ -70,7 +70,7 @@ public final class LiveCaptionStripPanel: NSPanel {
         if !isVisible || alphaValue < 0.95 {
             orderFrontRegardless()
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.06
                 animator().alphaValue = 1.0
             }
         }

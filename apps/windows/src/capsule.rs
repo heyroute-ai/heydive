@@ -1,6 +1,7 @@
 use crate::config;
 use crate::dictation::{DictationController, DictationEvent};
 use crate::input::{self, WindowsInputEngine};
+use crate::sequencer::{Command as DesktopCommand, CommandSequencer, Outcome};
 use crate::logger;
 use crate::overlay::{OverlayColor, OverlayController, WDA_EXCLUDE_FROM_CAPTURE};
 use crate::transport::{self, ConnectParams, RealtimeSessionHandle, TransportEvent};
@@ -127,6 +128,7 @@ mod win32_capsule {
         rt: tokio::runtime::Runtime,
         overlay: OverlayController,
         input_engine: Arc<WindowsInputEngine>,
+        sequencer: CommandSequencer,
         hwnd: HWND,
         drawer_hwnd: HWND,
         prompt_edit_hwnd: HWND,
@@ -1167,6 +1169,11 @@ mod win32_capsule {
                     }
                     MENU_ALLOW_INPUT => {
                         self.allow_input = !self.allow_input;
+                        if !self.allow_input {
+                            self.sequencer.cancel_where(|_, kind, _| {
+                                !WindowsInputEngine::is_canvas_command_type(kind)
+                            });
+                        }
                         logger::info(
                             "policy.allow_input",
                             &[("enabled", if self.allow_input { "true" } else { "false" })],
@@ -1312,7 +1319,7 @@ mod win32_capsule {
                     ("last_total_billed_sec", &self.last_total_billed_sec.to_string()),
                 ],
             );
-            self.input_engine.release_all();
+            self.stop_commands();
             self.overlay.clear_immediately();
             if let Some(sess) = self.session.take() {
                 sess.disconnect();
@@ -1347,7 +1354,8 @@ mod win32_capsule {
                     ],
                 );
             }
-            self.input_engine.release_all();
+            // The process may exit right after this: make sure held keys are really released.
+            let _ = self.stop_commands().recv_timeout(Duration::from_millis(300));
             self.overlay.clear_immediately();
             if let Some(sess) = self.session.take() {
                 sess.disconnect_and_wait(Duration::from_millis(2500));
@@ -1498,7 +1506,7 @@ mod win32_capsule {
                     self.is_connected = false;
                     self.session_start = None;
                     self.session = None;
-                    self.input_engine.release_all();
+                    self.stop_commands();
                     self.render();
                 }
                 TransportEvent::Notice(msg) => {
@@ -1535,7 +1543,7 @@ mod win32_capsule {
                     } else {
                         "连接异常"
                     };
-                    self.input_engine.release_all();
+                    self.stop_commands();
                     self.overlay.clear_immediately();
                     self.active_session_id.clear();
                     self.last_total_billed_sec = 0;
@@ -1544,103 +1552,134 @@ mod win32_capsule {
                     self.session_start = None;
                     self.show_toast(short, OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 2600);
                 }
-                TransportEvent::AudioClear => {}
+                TransportEvent::AudioClear => {
+                    // Annotations still waiting belong to speech nobody will hear. Mouse and keyboard
+                    // steps go on; the provider cancels those itself.
+                    self.sequencer.cancel_where(|_, kind, started| {
+                        !started
+                            && WindowsInputEngine::is_canvas_command_type(kind)
+                            && !WindowsInputEngine::is_canvas_clear_type(kind)
+                    });
+                }
                 TransportEvent::Commands {
                     updates,
+                    cancelled,
                     video_width,
                     video_height,
                     elapsed_us,
                 } => {
-                    let allow_input = self.allow_input;
-                    let engine = Arc::clone(&self.input_engine);
-                    let overlay = self.overlay.clone();
-                    let sid = self.active_session_id.clone();
-                    let session_opt = self.session.clone();
-                    let hwnd_val = self.hwnd.0 as isize;
-
-                    // Execute command batch off the UI thread so courtesy waits/sleeps never block 60fps UI
-                    std::thread::spawn(move || {
-                        let mut results: Vec<Value> = Vec::new();
-                        let mut should_hangup = false;
-                        let mut ok_count = 0usize;
-                        let mut types = Vec::new();
-
-                        for u in &updates {
-                            let Some(cid) = u.get("command_id").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let Some(cmd) = u.get("command") else {
-                                continue;
-                            };
-                            let ctype = cmd.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            types.push(ctype.to_string());
-
-                            if ctype == "computer.hangup" || ctype == "computer.stop" {
-                                should_hangup = true;
-                                ok_count += 1;
-                                results.push(json!({
-                                    "command_id": cid,
-                                    "status": "succeeded",
-                                    "timestamp": elapsed_us
-                                }));
-                                break;
-                            }
-
-                            let ok = if WindowsInputEngine::is_canvas_command_type(ctype) {
-                                engine.execute_canvas_command(cmd, video_width, video_height, &overlay)
-                            } else {
-                                engine.execute_input_command(
-                                    cmd,
-                                    video_width,
-                                    video_height,
-                                    &overlay,
-                                    allow_input,
-                                )
-                            };
-                            if ok {
-                                ok_count += 1;
-                                results.push(json!({
-                                    "command_id": cid,
-                                    "status": "succeeded",
-                                    "timestamp": elapsed_us
-                                }));
-                            } else {
-                                results.push(json!({
-                                    "command_id": cid,
-                                    "status": "failed",
-                                    "code": "execution_failed",
-                                    "timestamp": elapsed_us
-                                }));
-                            }
-                        }
-
-                        logger::info(
-                            "session.commands",
-                            &[
-                                ("session_id", &sid),
-                                ("count", &results.len().to_string()),
-                                ("ok", &ok_count.to_string()),
-                                ("types", &types.join(",")),
-                            ],
-                        );
-
-                        let held = engine.active_modifiers_list();
-                        if let Some(ref sess) = session_opt {
-                            sess.acknowledge_commands(results, held);
-                        }
-                        if should_hangup {
-                            unsafe {
-                                let _ = PostMessageW(
-                                    HWND(hwnd_val as *mut _),
-                                    WM_REMOTE_HANGUP,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                        }
-                    });
+                    if !cancelled.is_empty() {
+                        self.sequencer
+                            .cancel_where(|id, _, _| cancelled.iter().any(|c| c == id));
+                    }
+                    self.run_commands(&updates, video_width, video_height, elapsed_us);
                 }
             }
+        }
+
+        /// Runs a batch off the UI thread, strictly after the batches before it.
+        fn run_commands(&mut self, updates: &[Value], vw: u32, vh: u32, elapsed_us: i64) {
+            let mut batch = Vec::new();
+            let mut ends_session = false;
+            for command in updates.iter().filter_map(DesktopCommand::from_update) {
+                let stop = command.kind == "computer.stop";
+                ends_session = stop || command.kind == "computer.hangup";
+                batch.push(command);
+                if stop {
+                    // "Stop" must not wait behind whatever is still queued or sleeping.
+                    self.sequencer.cancel_where(|_, _, _| true);
+                }
+                if ends_session {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                return;
+            }
+
+            let arrived = Instant::now();
+            let allow_input = self.allow_input;
+            let engine = Arc::clone(&self.input_engine);
+            let ack_engine = Arc::clone(&self.input_engine);
+            let overlay = self.overlay.clone();
+            let sid = self.active_session_id.clone();
+            let session = self.session.clone();
+            let hwnd_val = self.hwnd.0 as isize;
+            self.sequencer.submit(
+                batch,
+                move |c| match c.kind.as_str() {
+                    "computer.hangup" | "computer.stop" => true,
+                    kind if WindowsInputEngine::is_canvas_command_type(kind) => {
+                        engine.execute_canvas_command(&c.payload, vw, vh, &overlay)
+                    }
+                    _ => engine.execute_input_command(
+                        &c.payload,
+                        vw,
+                        vh,
+                        &overlay,
+                        allow_input,
+                        &c.token,
+                    ),
+                },
+                move |results, queued| {
+                    let count = |o: Outcome| {
+                        results.iter().filter(|r| r.outcome == o).count().to_string()
+                    };
+                    let kinds: Vec<&str> = results.iter().map(|r| r.kind.as_str()).collect();
+                    logger::info(
+                        "session.commands",
+                        &[
+                            ("session_id", &sid),
+                            ("count", &results.len().to_string()),
+                            ("ok", &count(Outcome::Succeeded)),
+                            ("cancelled", &count(Outcome::Cancelled)),
+                            ("types", &kinds.join(",")),
+                            ("queued_ms", &queued.as_millis().to_string()),
+                            ("done_ms", &arrived.elapsed().as_millis().to_string()),
+                        ],
+                    );
+                    if let Some(sess) = session {
+                        let acks = results
+                            .iter()
+                            .map(|r| match r.outcome {
+                                Outcome::Succeeded => json!({
+                                    "command_id": r.id,
+                                    "status": "succeeded",
+                                    "timestamp": elapsed_us
+                                }),
+                                other => json!({
+                                    "command_id": r.id,
+                                    "status": "failed",
+                                    "code": if other == Outcome::Cancelled { "cancelled" } else { "execution_failed" },
+                                    "timestamp": elapsed_us
+                                }),
+                            })
+                            .collect();
+                        sess.acknowledge_commands(acks, ack_engine.active_modifiers_list());
+                    }
+                    if ends_session {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_val as *mut _),
+                                WM_REMOTE_HANGUP,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                },
+            );
+        }
+
+        /// Interrupts the running command, drops the queued ones and lets go of held keys. Clears the
+        /// overlay again at the end in case an annotation was being added at that very moment.
+        fn stop_commands(&self) -> std::sync::mpsc::Receiver<()> {
+            let engine = Arc::clone(&self.input_engine);
+            let overlay = self.overlay.clone();
+            self.sequencer.cancel_all(move || {
+                engine.release_all();
+                overlay.clear_immediately();
+            })
         }
     }
 
@@ -1829,6 +1868,7 @@ mod win32_capsule {
                 rt,
                 overlay,
                 input_engine,
+                sequencer: CommandSequencer::new(),
                 hwnd,
                 drawer_hwnd,
                 prompt_edit_hwnd,

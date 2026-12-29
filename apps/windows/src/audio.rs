@@ -1,12 +1,12 @@
 use crate::logger;
+use crate::playout::{Playout, Stats};
 use audiopus::coder::{Decoder as OpusDecoder, Encoder as OpusEncoder};
 use audiopus::{Application, Channels, SampleRate};
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use webrtc::media::Sample;
@@ -15,141 +15,11 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 const OPUS_SAMPLE_RATE: u32 = 48_000;
 const OPUS_FRAME_SAMPLES_PER_CH: usize = 960; // 20ms @ 48kHz
 const OPUS_STEREO_FRAME_LEN: usize = OPUS_FRAME_SAMPLES_PER_CH * 2;
-const MAX_PLAYBACK_SAMPLES: usize = OPUS_SAMPLE_RATE as usize * 2 * 10; // 10 seconds stereo cap
-const VOICE_PREBUFFER_STEREO_SAMPLES: usize = (OPUS_SAMPLE_RATE as usize * 100 / 1000) * 2; // 100ms
-const VOICE_MAX_LATENCY_STEREO_SAMPLES: usize = (OPUS_SAMPLE_RATE as usize * 360 / 1000) * 2; // 360ms cap
-const VOICE_TRIM_TARGET_STEREO_SAMPLES: usize = (OPUS_SAMPLE_RATE as usize * 150 / 1000) * 2; // 150ms target
-const VOICE_FADE_FRAMES: usize = 64;
 const MIC_QUEUE_CAPACITY: usize = 64; // bounded queue (~1.28s) for strict ordering and backpressure
-
-struct PlaybackPlayoutState {
-    buf: VecDeque<f32>,
-    prebuffering: bool,
-    flushed: bool,
-    read_pos_frames: f64,
-    fade_in_frames: usize,
-    fade_out_left: usize,
-    last_l: f32,
-    last_r: f32,
-}
-
-impl PlaybackPlayoutState {
-    fn new() -> Self {
-        Self {
-            buf: VecDeque::with_capacity(OPUS_STEREO_FRAME_LEN * 8),
-            prebuffering: true,
-            flushed: false,
-            read_pos_frames: 0.0,
-            fade_in_frames: 0,
-            fade_out_left: 0,
-            last_l: 0.0,
-            last_r: 0.0,
-        }
-    }
-
-    fn clear(&mut self) {
-        if !self.buf.is_empty() {
-            self.fade_out_left = VOICE_FADE_FRAMES;
-        }
-        self.buf.clear();
-        self.prebuffering = true;
-        self.flushed = false;
-        self.read_pos_frames = 0.0;
-    }
-
-    fn push_stereo(&mut self, samples: &[f32]) {
-        if self.buf.len() + samples.len() > MAX_PLAYBACK_SAMPLES {
-            let drop_n = (self.buf.len() + samples.len()).saturating_sub(MAX_PLAYBACK_SAMPLES);
-            let to_drain = (drop_n.min(self.buf.len()) / 2) * 2;
-            self.buf.drain(..to_drain);
-        }
-        self.buf.extend(samples);
-        if self.buf.len() > VOICE_MAX_LATENCY_STEREO_SAMPLES {
-            let drop_n = self.buf.len() - VOICE_TRIM_TARGET_STEREO_SAMPLES;
-            let to_drain = (drop_n / 2) * 2;
-            self.buf.drain(..to_drain);
-            self.fade_in_frames = 0;
-        }
-    }
-
-    fn fill_output(&mut self, out: &mut [f32], out_rate: u32, out_ch: usize) {
-        let ch = out_ch.max(1);
-        let frames = out.len() / ch;
-        let step = OPUS_SAMPLE_RATE as f64 / out_rate.max(1) as f64;
-        for fi in 0..frames {
-            let (l, r) = if self.fade_out_left > 0 {
-                let g = self.fade_out_left as f32 / VOICE_FADE_FRAMES as f32;
-                self.fade_out_left -= 1;
-                (self.last_l * g, self.last_r * g)
-            } else {
-                if self.prebuffering {
-                    if self.buf.len() >= VOICE_PREBUFFER_STEREO_SAMPLES
-                        || (self.flushed && self.buf.len() >= 2)
-                    {
-                        self.prebuffering = false;
-                        self.fade_in_frames = 0;
-                    } else {
-                        let o = fi * ch;
-                        out[o..o + ch].fill(0.0);
-                        continue;
-                    }
-                }
-                if self.buf.len() < 2 {
-                    if !self.flushed && (self.last_l.abs() > 1e-5 || self.last_r.abs() > 1e-5) {
-                        self.fade_out_left = VOICE_FADE_FRAMES;
-                    }
-                    self.prebuffering = true;
-                    self.flushed = false;
-                    self.read_pos_frames = 0.0;
-                    let o = fi * ch;
-                    out[o..o + ch].fill(0.0);
-                    continue;
-                }
-                let frac = self.read_pos_frames as f32;
-                let l0 = self.buf[0];
-                let r0 = self.buf[1];
-                let (l1, r1) = if self.buf.len() >= 4 {
-                    (self.buf[2], self.buf[3])
-                } else {
-                    (l0, r0)
-                };
-                let mut l = l0 + (l1 - l0) * frac;
-                let mut r = r0 + (r1 - r0) * frac;
-                if self.fade_in_frames < VOICE_FADE_FRAMES {
-                    let g = self.fade_in_frames as f32 / VOICE_FADE_FRAMES as f32;
-                    l *= g;
-                    r *= g;
-                    self.fade_in_frames += 1;
-                }
-                self.last_l = l;
-                self.last_r = r;
-                self.read_pos_frames += step;
-                let adv_frames = self.read_pos_frames.floor() as usize;
-                if adv_frames > 0 {
-                    self.read_pos_frames -= adv_frames as f64;
-                    let drain = (adv_frames * 2).min(self.buf.len());
-                    self.buf.drain(..drain);
-                }
-                (l, r)
-            };
-            let o = fi * ch;
-            if ch == 1 {
-                out[o] = (l + r) * 0.5;
-            } else {
-                out[o] = l;
-                out[o + 1] = r;
-                for c in 2..ch {
-                    out[o + c] = 0.0;
-                }
-            }
-        }
-    }
-}
 
 pub struct AudioPipeline {
     stop_flag: Arc<AtomicBool>,
-    playback_buf: Arc<Mutex<VecDeque<f32>>>,
-    playout_state: Arc<Mutex<PlaybackPlayoutState>>,
+    playout: Arc<Mutex<Playout>>,
     opus_decoder: Mutex<Option<OpusDecoder>>,
     mic_tx: Mutex<Option<mpsc::Sender<Sample>>>,
     _streams: Mutex<Vec<SendStream>>,
@@ -167,9 +37,7 @@ impl AudioPipeline {
         on_notice: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let playback_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
-            OPUS_STEREO_FRAME_LEN * 8,
-        )));
+        let playout = Arc::new(Mutex::new(Playout::new()));
         let opus_decoder = OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo).ok();
         let mut streams = Vec::new();
         let mut mic_tx_holder: Option<mpsc::Sender<Sample>> = None;
@@ -347,7 +215,7 @@ impl AudioPipeline {
                     let out_rate = default_cfg.sample_rate().0;
                     let out_ch = default_cfg.channels() as usize;
                     let cfg: StreamConfig = default_cfg.clone().into();
-                    let pb = Arc::clone(&playback_buf);
+                    let playout_out = Arc::clone(&playout);
                     let stop_out = Arc::clone(&stop_flag);
 
                     let fill_output = move |out: &mut [f32]| {
@@ -355,41 +223,8 @@ impl AudioPipeline {
                             out.fill(0.0);
                             return;
                         }
-                        let mut guard = pb.lock().unwrap_or_else(|e| e.into_inner());
-                        let frames = out.len() / out_ch.max(1);
-                        let ratio = OPUS_SAMPLE_RATE as f64 / out_rate.max(1) as f64;
-                        let needed_src_frames = ((frames as f64) * ratio).ceil() as usize;
-
-                        if guard.len() < 2 {
-                            out.fill(0.0);
-                            return;
-                        }
-
-                        let avail_src_frames = (guard.len() / 2).min(needed_src_frames);
-                        let mut src_stereo = Vec::with_capacity(avail_src_frames * 2);
-                        for _ in 0..(avail_src_frames * 2) {
-                            src_stereo.push(guard.pop_front().unwrap_or(0.0));
-                        }
-                        drop(guard);
-
-                        for f in 0..frames {
-                            let sf = ((f as f64) * ratio) as usize;
-                            let (l, r) = if sf < avail_src_frames {
-                                (src_stereo[sf * 2], src_stereo[sf * 2 + 1])
-                            } else {
-                                (0.0, 0.0)
-                            };
-                            let base = f * out_ch;
-                            if out_ch == 1 {
-                                out[base] = (l + r) * 0.5;
-                            } else {
-                                out[base] = l;
-                                out[base + 1] = r;
-                                for c in 2..out_ch {
-                                    out[base + c] = 0.0;
-                                }
-                            }
-                        }
+                        let mut guard = playout_out.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.fill(out, out_rate, out_ch);
                     };
 
                     let out_stream_res = match default_cfg.sample_format() {
@@ -465,8 +300,7 @@ impl AudioPipeline {
 
         Self {
             stop_flag,
-            playback_buf,
-            playout_state: Arc::new(Mutex::new(PlaybackPlayoutState::new())),
+            playout,
             opus_decoder: Mutex::new(opus_decoder),
             mic_tx: Mutex::new(mic_tx_holder),
             _streams: Mutex::new(streams),
@@ -484,29 +318,26 @@ impl AudioPipeline {
         let mut pcm = [0.0f32; OPUS_STEREO_FRAME_LEN * 2];
         if let Ok(samples_per_ch) = decoder.decode_float(Some(packet), &mut pcm[..], false) {
             let total = samples_per_ch * 2;
-            let mut pb = self.playback_buf.lock().unwrap_or_else(|e| e.into_inner());
-            if pb.len() + total > MAX_PLAYBACK_SAMPLES {
-                let drop_n = (pb.len() + total).saturating_sub(MAX_PLAYBACK_SAMPLES);
-                let to_drain = drop_n.min(pb.len());
-                pb.drain(..to_drain);
-            }
-            pb.extend(&pcm[..total]);
+            self.playout().push(&pcm[..total]);
         }
+    }
+
+    fn playout(&self) -> MutexGuard<'_, Playout> {
+        self.playout.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn clear_playback_buffer(&self) {
-        if let Ok(mut pb) = self.playback_buf.lock() {
-            pb.clear();
-        }
-        if let Ok(mut st) = self.playout_state.lock() {
-            st.clear();
-        }
+        self.playout().clear();
     }
 
     pub fn flush_playback_buffer(&self) {
-        if let Ok(mut st) = self.playout_state.lock() {
-            st.flushed = true;
-        }
+        self.playout().flush();
+    }
+
+    /// Speech waiting to be played (ms) and the counters since the session started.
+    pub fn playback_stats(&self) -> (f64, Stats) {
+        let playout = self.playout();
+        (playout.queued_ms(), playout.stats())
     }
 
     pub fn push_pcm24k_mono(&self, pcm_le_bytes: &[u8]) {
@@ -518,8 +349,7 @@ impl AudioPipeline {
             .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
             .collect();
         let stereo_48k = resample_to_48k_stereo(&samples_24k, 1, 24_000);
-        let mut st = self.playout_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.push_stereo(&stereo_48k);
+        self.playout().push(&stereo_48k);
     }
 
     pub fn start_pcm24k_mono(
@@ -527,8 +357,7 @@ impl AudioPipeline {
         on_notice: Arc<dyn Fn(String) + Send + Sync>,
     ) -> (Self, mpsc::Receiver<Vec<u8>>) {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let playback_buf = Arc::new(Mutex::new(VecDeque::<f32>::new()));
-        let playout_state = Arc::new(Mutex::new(PlaybackPlayoutState::new()));
+        let playout = Arc::new(Mutex::new(Playout::new()));
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<u8>>(MIC_QUEUE_CAPACITY);
         let mut streams = Vec::new();
         let host = cpal::default_host();
@@ -599,7 +428,7 @@ impl AudioPipeline {
                 let out_rate = default_cfg.sample_rate().0;
                 let out_ch = default_cfg.channels() as usize;
                 let cfg: StreamConfig = default_cfg.clone().into();
-                let st = Arc::clone(&playout_state);
+                let st = Arc::clone(&playout);
                 let stop_out = Arc::clone(&stop_flag);
                 let fill = move |out: &mut [f32]| {
                     if stop_out.load(Ordering::Relaxed) {
@@ -607,7 +436,7 @@ impl AudioPipeline {
                         return;
                     }
                     let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.fill_output(out, out_rate, out_ch);
+                    guard.fill(out, out_rate, out_ch);
                 };
                 if let Ok(stream) = output_dev.build_output_stream(
                     &cfg,
@@ -625,8 +454,7 @@ impl AudioPipeline {
         (
             Self {
                 stop_flag,
-                playback_buf,
-                playout_state,
+                playout,
                 opus_decoder: Mutex::new(None),
                 mic_tx: Mutex::new(None),
                 _streams: Mutex::new(streams),
@@ -735,19 +563,5 @@ mod tests {
         assert!((out[2] - 0.5).abs() < 1e-5);
         assert!((out[4] - 1.0).abs() < 1e-5);
         assert!((out[6] - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn test_playback_prebuffer_and_flush() {
-        let mut st = PlaybackPlayoutState::new();
-        let short_chunk = vec![0.5f32; 200];
-        st.push_stereo(&short_chunk);
-        let mut out = vec![0.0f32; 128];
-        st.fill_output(&mut out, 48_000, 2);
-        assert!(out.iter().all(|&v| v == 0.0), "should stay silent until 180ms prebuffer or flush");
-
-        st.flushed = true;
-        st.fill_output(&mut out, 48_000, 2);
-        assert!(out.iter().any(|&v| v > 0.0), "flush should release buffered short reply");
     }
 }

@@ -14,77 +14,51 @@ public enum RealtimeTransportEvent {
     case ready
     case audioLevel(Float)
     case transcript(role: String, text: String, isFinal: Bool)
+    /// Assistant captions on screen are void: the user interrupted, or the session ended.
+    case transcriptCleared
+    /// The provider dropped its queued speech because the user started talking (screen mode).
+    case bargeIn
+    /// Numeric latency counters for the last interval. Never contains screen, transcript or key data.
+    case metrics([String: Double])
     case voicePreviewState(voice: String, playing: Bool)
     case disconnected(sessionId: String, totalBilledSec: Int)
     case error(String)
-    case commands(updates: [[String: Any]], videoWidth: CGFloat, videoHeight: CGFloat, elapsedUs: Int64)
+    case commands(updates: [[String: Any]], cancelledIds: [String], videoWidth: CGFloat, videoHeight: CGFloat, elapsedUs: Int64)
 }
 
-public final class LoopbackFrameServer {
+/// Serves the media engine page from a loopback origin, which WebKit treats as a secure context.
+final class EnginePageServer {
     private var listener: NWListener?
-    private let capturer: NativeScreenCapturer
-    private let htmlData: Data
-    public private(set) var port: UInt16 = 0
-    private let queue = DispatchQueue(label: "ai.heyroute.heydive.loopback", qos: .userInteractive)
+    private let response: Data
+    private let queue = DispatchQueue(label: "ai.heyroute.heydive.loopback", qos: .userInitiated)
 
-    public init(capturer: NativeScreenCapturer, html: String = RealtimeWebRTCBridge.engineHTML) {
-        self.capturer = capturer
-        self.htmlData = Data(html.utf8)
+    init(html: String) {
+        let body = Data(html.utf8)
+        response = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8) + body
     }
 
-    public func start(onReady: @escaping (UInt16) -> Void) {
-        guard let nw = try? NWListener(using: .tcp, on: .any) else { return }
-        nw.stateUpdateHandler = { [weak self] state in
-            if case .ready = state, let p = nw.port?.rawValue, let self = self, self.port == 0 {
-                self.port = p
-                DispatchQueue.main.async { onReady(p) }
+    func start(onReady: @escaping (UInt16) -> Void) {
+        let params = NWParameters.tcp
+        params.requiredInterfaceType = .loopback
+        guard let nw = try? NWListener(using: params, on: .any) else { return }
+        nw.stateUpdateHandler = { [weak nw] state in
+            if case .ready = state, let port = nw?.port?.rawValue {
+                DispatchQueue.main.async { onReady(port) }
             }
         }
         nw.newConnectionHandler = { [weak self] conn in
-            self?.handle(conn)
+            guard let self = self else { return }
+            conn.start(queue: self.queue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+                guard let self = self, data != nil else {
+                    conn.cancel()
+                    return
+                }
+                conn.send(content: self.response, completion: .contentProcessed { _ in conn.cancel() })
+            }
         }
         nw.start(queue: queue)
-        self.listener = nw
-    }
-
-    private func handle(_ conn: NWConnection) {
-        conn.start(queue: queue)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self = self, let data = data,
-                  let req = String(data: data, encoding: .utf8) else {
-                conn.cancel()
-                return
-            }
-            let firstLine = req.split(separator: "\r\n", maxSplits: 1).first ?? ""
-            let path = firstLine.split(separator: " ").dropFirst().first ?? "/"
-
-            if path.hasPrefix("/frame") {
-                var sinceSeq: UInt64 = 0
-                if let qRange = path.range(of: "since=") {
-                    let tail = path[qRange.upperBound...]
-                    let numStr = tail.prefix(while: { $0.isNumber })
-                    sinceSeq = UInt64(numStr) ?? 0
-                }
-                let (maybeJpg, seq) = self.capturer.latestFrameIfNewer(than: sinceSeq)
-                if seq == 0 {
-                    let hdr = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                } else if let jpg = maybeJpg {
-                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpg.count)\r\nX-Frame-Width: \(self.capturer.captureWidth)\r\nX-Frame-Height: \(self.capturer.captureHeight)\r\nX-Frame-Seq: \(seq)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                    var resp = Data(hdr.utf8)
-                    resp.append(jpg)
-                    conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
-                } else {
-                    let hdr = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nX-Frame-Seq: \(seq)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                    conn.send(content: Data(hdr.utf8), completion: .contentProcessed { _ in conn.cancel() })
-                }
-            } else {
-                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(self.htmlData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                var resp = Data(hdr.utf8)
-                resp.append(self.htmlData)
-                conn.send(content: resp, completion: .contentProcessed { _ in conn.cancel() })
-            }
-        }
+        listener = nw
     }
 }
 
@@ -92,7 +66,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     public private(set) var webView: WKWebView!
     public private(set) var isEngineReady = false
     public var onEvent: ((RealtimeTransportEvent) -> Void)?
-    private var loopback: LoopbackFrameServer!
+    private var pageServer: EnginePageServer!
 
     public init(capturer: NativeScreenCapturer) {
         super.init()
@@ -103,10 +77,19 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         webView.uiDelegate = self
         webView.alphaValue = 0.01
 
-        loopback = LoopbackFrameServer(capturer: capturer)
-        loopback.start { [weak self] port in
-            self?.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
-            self?.isEngineReady = true
+        capturer.frames.start { [weak self] framePort in
+            guard let self = self else { return }
+            // Injected natively: the token must not be readable from the loopback page server.
+            self.webView.configuration.userContentController.addUserScript(WKUserScript(
+                source: "window.heydiveFrames = { port: \(framePort), token: '\(capturer.frames.token)' };",
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            ))
+            self.pageServer = EnginePageServer(html: Self.engineHTML)
+            self.pageServer.start { [weak self] port in
+                self?.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(port)/")!))
+                self?.isEngineReady = true
+            }
         }
     }
 
@@ -235,6 +218,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             let text = (body["text"] as? String) ?? ""
             let isFinal = (body["isFinal"] as? Bool) ?? false
             onEvent?(.transcript(role: role, text: text, isFinal: isFinal))
+        case "transcript_clear":
+            onEvent?(.transcriptCleared)
+        case "barge_in":
+            onEvent?(.bargeIn)
+        case "metrics":
+            let raw = (body["fields"] as? [String: Any]) ?? [:]
+            onEvent?(.metrics(raw.compactMapValues { ($0 as? NSNumber)?.doubleValue }))
         case "preview_state":
             let voice = (body["voice"] as? String) ?? ""
             let playing = (body["playing"] as? Bool) ?? false
@@ -250,7 +240,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             let vh = CGFloat((body["vh"] as? NSNumber)?.doubleValue ?? 900)
             let baseUs = (body["elapsedUs"] as? NSNumber)?.int64Value ?? 0
             let updates = (body["updates"] as? [[String: Any]]) ?? []
-            onEvent?(.commands(updates: updates, videoWidth: vw, videoHeight: vh, elapsedUs: baseUs))
+            let cancelled = (body["cancelled"] as? [String]) ?? []
+            onEvent?(.commands(updates: updates, cancelledIds: cancelled, videoWidth: vw, videoHeight: vh, elapsedUs: baseUs))
         default:
             break
         }
@@ -261,15 +252,17 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     <canvas id="c" width="1440" height="900"></canvas>
     <audio id="a" autoplay></audio>
     <audio id="previewAudio"></audio>
+    <script id="playoutCore">\(VoiceTimelineCore.playoutJS)</script>
+    <script>\(VoiceTimelineCore.captionJS)</script>
     <script>
     const MAX_DC_BYTES = 64 * 1024;
     const MAX_USER_TEXT_BYTES = 8 * 1024;
     const textEncoder = (typeof TextEncoder !== "undefined") ? new TextEncoder() : null;
-    let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null, pumpTimer = null;
-    let activeSessionId = "", activeBaseUrl = "", lastTotalBilledSec = 0, micMuted = false, pumpBusy = false, lastFrameSeq = 0;
+    let pc = null, dc = null, canvasStream = null, micStream = null, startTime = 0, hbTimer = null;
+    let activeSessionId = "", activeBaseUrl = "", lastTotalBilledSec = 0, micMuted = false;
     let connectSeq = 0, hbFailCount = 0;
     let meterTimer = null, meterCtx = null, meterMicAnalyser = null, meterRemoteAnalyser = null, meterMicSrc = null, meterRemoteSrc = null;
-    let meterFallbackPeak = 0, transcriptUserBuf = "", transcriptAsstBuf = "";
+    let meterFallbackPeak = 0, transcriptUserBuf = "";
     const previewBlobCache = new Map();
     let activePreviewVoice = "", previewReqSeq = 0;
     const seen = new Set();
@@ -346,50 +339,164 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       }, 60);
     }
 
-    function resetTranscriptBuffers() {
-      transcriptUserBuf = "";
-      transcriptAsstBuf = "";
+    // --- Latency telemetry: numbers only, one summary every 10 s while a session is live.
+    let metricSamples = {}, metricCounts = {}, metricTimer = null, jitterTimer = null, metricPrev = {}, remoteJitterMs = 0;
+    function sampleMetric(name, value) {
+      const list = metricSamples[name] || (metricSamples[name] = []);
+      if (list.length < 600 && isFinite(value)) list.push(value);
+    }
+    function countMetric(name, n = 1) { metricCounts[name] = (metricCounts[name] || 0) + n; }
+    function sinceLast(name, value) {
+      const d = value - (metricPrev[name] || 0);
+      metricPrev[name] = value;
+      return d;
+    }
+    async function readPeerStats(peer, fields) {
+      const report = await peer.getStats();
+      report.forEach((s) => {
+        if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") {
+          if (s.currentRoundTripTime !== undefined) fields.rtt_ms = s.currentRoundTripTime * 1000;
+          if (s.availableOutgoingBitrate) fields.uplink_kbps = s.availableOutgoingBitrate / 1000;
+        } else if (s.type === "outbound-rtp" && s.kind === "video") {
+          const enc = sinceLast("fe", s.framesEncoded || 0), pkts = sinceLast("ps", s.packetsSent || 0);
+          fields.video_frames = enc;
+          if (enc > 0) {
+            fields.encode_ms = sinceLast("te", s.totalEncodeTime || 0) * 1000 / enc;
+            if (s.qpSum !== undefined) fields.video_qp = sinceLast("qp", s.qpSum) / enc;
+          }
+          if (pkts > 0 && s.totalPacketSendDelay !== undefined) fields.send_queue_ms = sinceLast("sd", s.totalPacketSendDelay) * 1000 / pkts;
+          fields.video_kbps = sinceLast("bs", s.bytesSent || 0) * 8 / 10000;
+          fields.nack = sinceLast("nk", s.nackCount || 0);
+          fields.pli = sinceLast("pl", s.pliCount || 0);
+        } else if (s.type === "remote-inbound-rtp" && s.kind === "video") {
+          fields.uplink_lost = sinceLast("ul", s.packetsLost || 0);
+          if (s.jitter !== undefined) fields.uplink_jitter_ms = s.jitter * 1000;
+        } else if (s.type === "inbound-rtp" && s.kind === "audio") {
+          if (remoteJitterMs) fields.voice_buffer_ms = remoteJitterMs;
+          if (s.jitter !== undefined) fields.voice_jitter_ms = s.jitter * 1000;
+          fields.voice_lost = sinceLast("al", s.packetsLost || 0);
+          fields.voice_concealed = sinceLast("cs", s.concealedSamples || 0);
+        }
+      });
+    }
+    // How long received speech currently waits before it is played.
+    async function readRemoteJitter() {
+      const receiver = pc && pc.getReceivers && pc.getReceivers().find(r => r.track && r.track.kind === "audio");
+      if (!receiver) return;
+      try {
+        (await receiver.getStats()).forEach((s) => {
+          if (s.type !== "inbound-rtp") return;
+          const out = sinceLast("je", s.jitterBufferEmittedCount || 0), hold = sinceLast("jd", s.jitterBufferDelay || 0);
+          if (out > 0) remoteJitterMs = hold * 1000 / out;
+        });
+      } catch {}
+    }
+    async function reportMetrics() {
+      const fields = Object.assign({}, metricCounts), samples = metricSamples;
+      metricSamples = {}; metricCounts = {};
+      for (const name in samples) {
+        const v = samples[name].sort((a, b) => a - b);
+        fields[name + "_p50"] = v[Math.round((v.length - 1) * 0.5)];
+        fields[name + "_p95"] = v[Math.round((v.length - 1) * 0.95)];
+        fields[name + "_n"] = v.length;
+      }
+      if (voiceStats) for (const name in voiceStats) fields["voice_" + name] = sinceLast("v_" + name, voiceStats[name]);
+      try { if (pc) await readPeerStats(pc, fields); } catch {}
+      if (Object.keys(fields).length) post("metrics", { fields });
+    }
+    function startMetrics() {
+      stopMetrics();
+      metricSamples = {}; metricCounts = {}; metricPrev = {}; remoteJitterMs = 0;
+      metricTimer = setInterval(reportMetrics, 10000);
+      if (pc) jitterTimer = setInterval(readRemoteJitter, 1000);
+    }
+    function stopMetrics() {
+      clearInterval(jitterTimer);
+      if (!metricTimer) return;
+      clearInterval(metricTimer);
+      metricTimer = null;
+      reportMetrics();
+    }
+
+    // --- Captions follow the speaker, see HeyDiveCaptionTimeline.
+    let voicePushed = 0, voicePlayed = 0, voiceStats = null, captionTimer = null;
+    const captions = new HeyDiveCaptionTimeline(
+      (text, isFinal) => post("transcript", { role: "assistant", text, isFinal }),
+      () => post("transcript_clear")
+    );
+    function speakerDelayMs() {
+      if (!voiceAudioCtx) return 0;
+      return Math.min(500, (voiceAudioCtx.outputLatency || voiceAudioCtx.baseLatency || 0) * 1000);
+    }
+    function captionClock() {
+      if (activeVoiceTransport === "webrtc") {
+        // Text and audio travel separately here; the jitter buffer is the part of the audio delay we can see.
+        const wait = Math.min(500, remoteJitterMs);
+        return { pushed: 0, played: Infinity, wait, delayMs: wait };
+      }
+      return { pushed: voicePushed, played: voicePlayed, delayMs: (voicePushed - voicePlayed) * 1000 / VOICE_RATE + speakerDelayMs() };
+    }
+    function pollCaptions() {
+      captions.poll(activeVoiceTransport === "webrtc" ? Infinity : voicePlayed, performance.now());
+      while (captions.holds.length) sampleMetric("caption_hold_ms", captions.holds.pop());
+      if (captions.pending.length && !captionTimer) captionTimer = setInterval(pollCaptions, 20);
+      else if (!captions.pending.length && captionTimer) { clearInterval(captionTimer); captionTimer = null; }
+    }
+    function onPlayoutPosition(m) {
+      voiceStats = m.stats;
+      if (!m.buffering) {
+        meterFallbackPeak = Math.max(meterFallbackPeak, 0.52);
+        sampleMetric("voice_buffer_ms", (m.pushed - m.played) * 1000 / VOICE_RATE);
+      }
+      // The device still has to play what the graph just produced (noticeable on Bluetooth).
+      const apply = () => { voicePlayed = Math.max(voicePlayed, m.played); if (captions.pending.length) pollCaptions(); };
+      const wait = speakerDelayMs();
+      if (wait > 8) setTimeout(apply, wait); else apply();
+    }
+    function interruptAssistant() {
+      if (activeVoiceTransport === "webrtc" || activeSessionMode.value === "screen") muteRemoteTail();
+      else clearVoicePlayback();
+      captions.interrupt();
+      pollCaptions();
+    }
+    // The peer connection offers no way to flush its jitter buffer, so silence what is left in it.
+    let remoteTailTimer = null;
+    function muteRemoteTail() {
+      const el = document.getElementById("a");
+      if (!el) return;
+      el.muted = true;
+      clearTimeout(remoteTailTimer);
+      remoteTailTimer = setTimeout(() => { el.muted = false; }, Math.max(80, Math.min(300, remoteJitterMs + 20)));
     }
 
     function handleTranscriptMessage(msg) {
       if (!msg || !msg.type) return;
       const t = msg.type;
+      const id = msg.response_id || (msg.response && msg.response.id) || "";
+      const role = String((msg.turn && msg.turn.role) || msg.role || "").toLowerCase();
       if (t === "turn.created") {
-        const role = String((msg.turn && msg.turn.role) || msg.role || "").toLowerCase();
-        if (role === "user") transcriptUserBuf = "";
-        else if (role === "assistant") transcriptAsstBuf = "";
+        if (role === "user") { transcriptUserBuf = ""; interruptAssistant(); }
+        else if (role === "assistant") captions.turnStarted();
+      } else if (t === "response.created") {
+        captions.turnStarted();
+      } else if (t === "input_audio_buffer.speech_started" || t === "output_audio.playback.clear" || t === "turn.interrupted") {
+        interruptAssistant();
       } else if (t === "input_transcript.added" || t === "conversation.input_transcript.delta" || t === "conversation.item.input_audio_transcription.delta") {
         const delta = (msg.item && msg.item.text) || msg.delta || msg.text || "";
         if (delta) {
           transcriptUserBuf += delta;
           post("transcript", { role: "user", text: transcriptUserBuf, isFinal: false });
         }
-      } else if (t === "conversation.item.input_audio_transcription.completed") {
-        const full = msg.transcript || transcriptUserBuf;
+      } else if (t === "conversation.item.input_audio_transcription.completed" || (t === "turn.done" && role === "user")) {
+        const full = msg.transcript || (msg.turn && msg.turn.transcript) || transcriptUserBuf;
         if (full) post("transcript", { role: "user", text: full, isFinal: true });
         transcriptUserBuf = "";
       } else if (t === "output_transcript.added" || t === "response.audio_transcript.delta" || t === "response.output_audio_transcript.delta") {
-        const delta = (msg.item && msg.item.text) || msg.delta || msg.text || "";
-        if (delta) {
-          transcriptAsstBuf += delta;
-          post("transcript", { role: "assistant", text: transcriptAsstBuf, isFinal: false });
-        }
-      } else if (t === "response.audio_transcript.done" || t === "response.output_audio_transcript.done") {
-        const full = msg.transcript || transcriptAsstBuf;
-        if (full) post("transcript", { role: "assistant", text: full, isFinal: true });
-        transcriptAsstBuf = "";
-      } else if (t === "turn.done") {
-        const role = String((msg.turn && msg.turn.role) || msg.role || "").toLowerCase();
-        const full = (msg.turn && msg.turn.transcript) || msg.transcript || "";
-        if (role === "user") {
-          const text = full || transcriptUserBuf;
-          if (text) post("transcript", { role: "user", text, isFinal: true });
-          transcriptUserBuf = "";
-        } else if (role === "assistant") {
-          const text = full || transcriptAsstBuf;
-          if (text) post("transcript", { role: "assistant", text, isFinal: true });
-          transcriptAsstBuf = "";
-        }
+        captions.delta((msg.item && msg.item.text) || msg.delta || msg.text || "", id, captionClock(), performance.now());
+        pollCaptions();
+      } else if (t === "response.audio_transcript.done" || t === "response.output_audio_transcript.done" || (t === "turn.done" && role === "assistant")) {
+        captions.done(msg.transcript || (msg.turn && msg.turn.transcript) || "", id, captionClock(), performance.now());
+        pollCaptions();
       }
     }
 
@@ -558,26 +665,53 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       }
     };
 
-    async function pumpFrameOnce() {
-      if (pumpBusy) return;
-      pumpBusy = true;
-      try {
-        const r = await fetch("/frame.jpg?since=" + lastFrameSeq, { cache: "no-store" });
-        if (r.status === 200) {
-          const seq = parseInt(r.headers.get("x-frame-seq") || "0", 10);
-          if (seq > 0) lastFrameSeq = seq;
-          const w = parseInt(r.headers.get("x-frame-width") || "0", 10);
-          const h = parseInt(r.headers.get("x-frame-height") || "0", 10);
-          if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
-            canvas.width = w;
-            canvas.height = h;
-          }
-          const bmp = await createImageBitmap(await r.blob());
-          ctx2d.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-          bmp.close();
-        }
-      } catch {}
-      pumpBusy = false;
+    // --- Screen feed: raw NV12 frames pushed by the native side, newest only, one in flight.
+    let frameSocket = null, frameRefreshTimers = [];
+    function paintFrame(buf) {
+      const h = new DataView(buf);
+      const w = h.getUint32(0, true), ht = h.getUint32(4, true), capturedMs = h.getFloat64(8, true);
+      if (canvas.width !== w || canvas.height !== ht) { canvas.width = w; canvas.height = ht; }
+      const frame = new VideoFrame(new Uint8Array(buf, 24), {
+        format: "NV12", codedWidth: w, codedHeight: ht, timestamp: Math.round(capturedMs * 1000),
+        colorSpace: { matrix: "bt709", primaries: "bt709", transfer: "bt709", fullRange: false }
+      });
+      ctx2d.drawImage(frame, 0, 0);
+      frame.close();
+      sampleMetric("frame_to_encoder_ms", Date.now() - capturedMs);
+      // Once the screen settles, repeat the picture so the encoder can sharpen text and answer
+      // keyframe requests; it only acts when it is handed a frame.
+      frameRefreshTimers.forEach(clearTimeout);
+      frameRefreshTimers = [120, 360, 1000].map(ms => setTimeout(touchCanvas, ms));
+    }
+    function touchCanvas() { ctx2d.drawImage(canvas, 0, 0, 1, 1, 0, 0, 1, 1); }
+    function startFrameFeed(mySeq) {
+      stopFrameFeed();
+      const cfg = window.heydiveFrames;
+      const ws = new WebSocket("ws://127.0.0.1:" + cfg.port);
+      ws.binaryType = "arraybuffer";
+      frameSocket = ws;
+      ws.onopen = () => ws.send(cfg.token);
+      ws.onmessage = (ev) => {
+        if (frameSocket !== ws) return;
+        try { paintFrame(ev.data); countMetric("frames_painted"); } catch { countMetric("frames_failed"); }
+        ws.send("next");
+      };
+      ws.onclose = () => {
+        if (frameSocket === ws && !isStale(mySeq)) setTimeout(() => { if (frameSocket === ws) startFrameFeed(mySeq); }, 200);
+      };
+    }
+    function stopFrameFeed() {
+      frameRefreshTimers.forEach(clearTimeout);
+      frameRefreshTimers = [];
+      const ws = frameSocket;
+      frameSocket = null;
+      if (ws) { try { ws.close(); } catch {} }
+    }
+
+    // WebRTC starts at 300 kbps and probes upwards, which leaves the first full screen unreadable for
+    // about a second. Start near the working rate; congestion control still lowers it when needed.
+    function withStartBitrate(sdp) {
+      return sdp.replace(/^(a=fmtp:\\d+ .*packetization-mode=1.*?)(\\r?)$/gm, "$1;x-google-start-bitrate=1200$2");
     }
 
     async function waitIce(peer, ms = 600) {
@@ -694,96 +828,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       });
     }
     const VOICE_RATE = 24000;
-    const VOICE_RING_CAP = VOICE_RATE * 10;
-    const VOICE_PREBUF_SAMPLES = 2400; // 100ms 低延迟起播缓冲
-    const VOICE_MAX_LATENCY_SAMPLES = 8640; // 360ms 最大水位追赶上限
-    const VOICE_TRIM_TARGET_SAMPLES = 3600; // 裁剪回 150ms
-    const VOICE_FADE_SAMPLES = 64;
-
-    // 兜底 ScriptProcessor 使用的同构环形缓冲状态
-    let fbRing = new Float32Array(VOICE_RING_CAP);
-    let fbWrite = 0, fbRead = 0, fbCount = 0;
-    let fbPrebuf = true, fbFlushed = false, fbReadFrac = 0;
-    let fbFadeIn = 0, fbFadeOutLeft = 0, fbLastSample = 0;
-
-    function resetFallbackRing() {
-      fbWrite = 0;
-      fbRead = 0;
-      fbCount = 0;
-      fbPrebuf = true;
-      fbFlushed = false;
-      fbReadFrac = 0;
-      fbFadeIn = 0;
-      fbFadeOutLeft = 0;
-      fbLastSample = 0;
-    }
-
-    function fbPushSamples(samples) {
-      for (let i = 0; i < samples.length; i++) {
-        if (fbCount >= VOICE_RING_CAP) {
-          fbRead = (fbRead + 1) % VOICE_RING_CAP;
-          fbCount--;
-        }
-        fbRing[fbWrite] = samples[i];
-        fbWrite = (fbWrite + 1) % VOICE_RING_CAP;
-        fbCount++;
-      }
-      if (fbCount > VOICE_MAX_LATENCY_SAMPLES) {
-        const drop = fbCount - VOICE_TRIM_TARGET_SAMPLES;
-        fbRead = (fbRead + drop) % VOICE_RING_CAP;
-        fbCount -= drop;
-        fbFadeIn = 0;
-      }
-    }
-
-    function fbPullOutput(out, outRate) {
-      const step = VOICE_RATE / outRate;
-      for (let i = 0; i < out.length; i++) {
-        if (fbFadeOutLeft > 0) {
-          const g = fbFadeOutLeft / VOICE_FADE_SAMPLES;
-          out[i] = fbLastSample * g;
-          fbFadeOutLeft--;
-          continue;
-        }
-        if (fbPrebuf) {
-          if (fbCount >= VOICE_PREBUF_SAMPLES || (fbFlushed && fbCount > 0)) {
-            fbPrebuf = false;
-            fbFadeIn = 0;
-          } else {
-            out[i] = 0;
-            continue;
-          }
-        }
-        if (fbCount <= 0) {
-          if (!fbFlushed && Math.abs(fbLastSample) > 1e-5) {
-            fbFadeOutLeft = VOICE_FADE_SAMPLES;
-          }
-          fbPrebuf = true;
-          fbFlushed = false;
-          fbReadFrac = 0;
-          out[i] = 0;
-          continue;
-        }
-        const s0 = fbRing[fbRead];
-        const nextIdx = fbCount > 1 ? (fbRead + 1) % VOICE_RING_CAP : fbRead;
-        const s1 = fbRing[nextIdx];
-        let val = s0 + (s1 - s0) * fbReadFrac;
-        if (fbFadeIn < VOICE_FADE_SAMPLES) {
-          val *= fbFadeIn / VOICE_FADE_SAMPLES;
-          fbFadeIn++;
-        }
-        fbLastSample = val;
-        out[i] = val;
-        fbReadFrac += step;
-        const adv = Math.floor(fbReadFrac);
-        if (adv > 0) {
-          fbReadFrac -= adv;
-          const actual = Math.min(adv, fbCount);
-          fbRead = (fbRead + actual) % VOICE_RING_CAP;
-          fbCount -= actual;
-        }
-      }
-    }
+    let fallbackPlayout = null; // used when the audio worklet is unavailable
 
     function float32ToPCM16Base64(float32) {
       const buf = new ArrayBuffer(float32.length * 2);
@@ -817,34 +862,21 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     function playPCM16Base64(b64) {
       const samples = decodePCM16Base64ToFloat32(b64);
       if (!samples || !voiceAudioCtx) return;
-      if (voiceWorkletNode) {
-        voiceWorkletNode.port.postMessage({ kind: "push", samples }, [samples.buffer]);
-      } else {
-        fbPushSamples(samples);
-      }
+      voicePushed += samples.length;
+      captions.noteAudio();
+      if (voiceWorkletNode) voiceWorkletNode.port.postMessage({ kind: "push", samples }, [samples.buffer]);
+      else if (fallbackPlayout) fallbackPlayout.push(samples);
     }
 
     function flushVoicePlayback() {
-      if (voiceWorkletNode) {
-        try { voiceWorkletNode.port.postMessage({ kind: "flush" }); } catch {}
-      } else {
-        fbFlushed = true;
-      }
+      if (voiceWorkletNode) voiceWorkletNode.port.postMessage({ kind: "flush" });
+      else if (fallbackPlayout) fallbackPlayout.flush();
     }
 
     function clearVoicePlayback() {
-      if (voiceWorkletNode) {
-        try { voiceWorkletNode.port.postMessage({ kind: "clear" }); } catch {}
-      }
-      if (fbCount > 0) {
-        fbFadeOutLeft = VOICE_FADE_SAMPLES;
-      }
-      fbWrite = 0;
-      fbRead = 0;
-      fbCount = 0;
-      fbPrebuf = true;
-      fbFlushed = false;
-      fbReadFrac = 0;
+      if (voiceWorkletNode) voiceWorkletNode.port.postMessage({ kind: "clear" });
+      else if (fallbackPlayout) fallbackPlayout.clear();
+      voicePlayed = voicePushed;
     }
 
     function isFatalVoiceErrorCode(code) {
@@ -876,9 +908,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
 
     function cleanupVoiceMode() {
       stopAudioMeter();
-      resetTranscriptBuffers();
+      transcriptUserBuf = "";
       try { clearVoicePlayback(); } catch {}
-      try { resetFallbackRing(); } catch {}
+      if (captionTimer) { clearInterval(captionTimer); captionTimer = null; }
+      captions.reset();
+      fallbackPlayout = null;
+      voicePushed = voicePlayed = 0;
+      voiceStats = null;
       try {
         const audioEl = document.getElementById("a");
         if (audioEl) audioEl.srcObject = null;
@@ -1097,6 +1133,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             window.heydiveDisconnect(cand, cfg.apiKey, false);
           };
 
+          startMetrics();
           playEarcon("ready");
           post("session_meta", { sessionId: activeSessionId, heartbeatSec: 10, initialBilledSec: 10 });
           post("ice", { state: localPc.iceConnectionState });
@@ -1154,7 +1191,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
 
     async function connectVoiceWSFallback(cfg, mySeq, sigOrder, existingMicStream) {
       activeVoiceTransport = "ws";
-      let openedWs = null, chosenBase = "", lastErr = "所有语音线路均不可达";
+      let openedWs = null, earlyMessages = [], chosenBase = "", lastErr = "所有语音线路均不可达";
       const subprotocols = ["realtime", "openai-insecure-api-key." + cfg.apiKey, "openai-beta.realtime-v1"];
       const voiceName = String(cfg.voice || "marin").trim().toLowerCase() || "marin";
       for (const cand of sigOrder) {
@@ -1162,6 +1199,9 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         try {
           const wsUrl = toWsBase(cand) + "/v1/realtime?model=gpt-realtime&voice=" + encodeURIComponent(voiceName);
           const ws = new WebSocket(wsUrl, subprotocols);
+          // The audio graph takes a moment to build; keep what the server says until then.
+          earlyMessages = [];
+          ws.onmessage = ev => earlyMessages.push(ev);
           await new Promise((resolve, reject) => {
             const timer = setTimeout(() => { try { ws.close(); } catch {} reject(new Error("connect_timeout")); }, 8000);
             ws.onopen = () => { clearTimeout(timer); resolve(); };
@@ -1182,7 +1222,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       voiceAudioCtx = new AudioCtx(); // 使用系统硬件原生采样率，避免 WebKit 跨采样率卡顿
       if (voiceAudioCtx.state === "suspended") { try { await voiceAudioCtx.resume(); } catch {} }
-      resetFallbackRing();
+      voicePushed = voicePlayed = 0;
       let micReady = false;
       if (existingMicStream && existingMicStream.getAudioTracks().length) {
         voiceSourceNode = voiceAudioCtx.createMediaStreamSource(existingMicStream);
@@ -1194,61 +1234,21 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       let usedWorklet = false;
       if (voiceAudioCtx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
         try {
-          const workletCode = `
+          const workletCode = document.getElementById("playoutCore").textContent + `
             class HeyDiveVoiceDuplexProcessor extends AudioWorkletProcessor {
               constructor() {
                 super();
-                this.inRate = sampleRate;
-                this.ratio = this.inRate / 24000;
-                this.step = 24000 / this.inRate;
+                this.ratio = sampleRate / 24000;
                 this.frac = 0;
                 this.micAcc = [];
-                this.cap = 24000 * 10;
-                this.ring = new Float32Array(this.cap);
-                this.wIdx = 0;
-                this.rIdx = 0;
-                this.count = 0;
-                this.prebufSamples = 2400;
-                this.maxLatency = 8640;
-                this.trimTarget = 3600;
-                this.fadeLen = 64;
-                this.prebuf = true;
-                this.flushed = false;
-                this.rFrac = 0;
-                this.fadeIn = 0;
-                this.fadeOutLeft = 0;
-                this.lastSample = 0;
+                this.playout = new HeyDivePlayout(24000);
+                this.sinceReport = 0;
+                this.wasSpeaking = false;
                 this.port.onmessage = (ev) => {
                   const m = ev.data;
-                  if (!m) return;
-                  if (m.kind === "push" && m.samples) {
-                    const s = m.samples;
-                    for (let i = 0; i < s.length; i++) {
-                      if (this.count >= this.cap) {
-                        this.rIdx = (this.rIdx + 1) % this.cap;
-                        this.count--;
-                      }
-                      this.ring[this.wIdx] = s[i];
-                      this.wIdx = (this.wIdx + 1) % this.cap;
-                      this.count++;
-                    }
-                    if (this.count > this.maxLatency) {
-                      const drop = this.count - this.trimTarget;
-                      this.rIdx = (this.rIdx + drop) % this.cap;
-                      this.count -= drop;
-                      this.fadeIn = 0;
-                    }
-                  } else if (m.kind === "flush") {
-                    this.flushed = true;
-                  } else if (m.kind === "clear") {
-                    if (this.count > 0) this.fadeOutLeft = this.fadeLen;
-                    this.wIdx = 0;
-                    this.rIdx = 0;
-                    this.count = 0;
-                    this.prebuf = true;
-                    this.flushed = false;
-                    this.rFrac = 0;
-                  }
+                  if (m.kind === "push") this.playout.push(m.samples);
+                  else if (m.kind === "flush") this.playout.flush();
+                  else if (m.kind === "clear") this.playout.clear();
                 };
               }
               process(inputs, outputs) {
@@ -1270,50 +1270,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
                 }
                 const outCh = outputs[0] && outputs[0][0];
                 if (outCh && outCh.length) {
-                  for (let i = 0; i < outCh.length; i++) {
-                    if (this.fadeOutLeft > 0) {
-                      outCh[i] = this.lastSample * (this.fadeOutLeft / this.fadeLen);
-                      this.fadeOutLeft--;
-                      continue;
-                    }
-                    if (this.prebuf) {
-                      if (this.count >= this.prebufSamples || (this.flushed && this.count > 0)) {
-                        this.prebuf = false;
-                        this.fadeIn = 0;
-                      } else {
-                        outCh[i] = 0;
-                        continue;
-                      }
-                    }
-                    if (this.count <= 0) {
-                      if (!this.flushed) {
-                        if (Math.abs(this.lastSample) > 1e-5) this.fadeOutLeft = this.fadeLen;
-                        this.port.postMessage({ kind: "underrun" });
-                      }
-                      this.prebuf = true;
-                      this.flushed = false;
-                      this.rFrac = 0;
-                      outCh[i] = 0;
-                      continue;
-                    }
-                    const s0 = this.ring[this.rIdx];
-                    const nextIdx = this.count > 1 ? (this.rIdx + 1) % this.cap : this.rIdx;
-                    const s1 = this.ring[nextIdx];
-                    let val = s0 + (s1 - s0) * this.rFrac;
-                    if (this.fadeIn < this.fadeLen) {
-                      val *= this.fadeIn / this.fadeLen;
-                      this.fadeIn++;
-                    }
-                    this.lastSample = val;
-                    outCh[i] = val;
-                    this.rFrac += this.step;
-                    const adv = Math.floor(this.rFrac);
-                    if (adv > 0) {
-                      this.rFrac -= adv;
-                      const actual = Math.min(adv, this.count);
-                      this.rIdx = (this.rIdx + actual) % this.cap;
-                      this.count -= actual;
-                    }
+                  const p = this.playout;
+                  p.pull(outCh, sampleRate);
+                  this.sinceReport += outCh.length;
+                  if ((p.speaking && this.sinceReport >= sampleRate * 0.015) || p.speaking !== this.wasSpeaking) {
+                    this.sinceReport = 0;
+                    this.wasSpeaking = p.speaking;
+                    this.port.postMessage({ kind: "pos", played: p.played, pushed: p.pushed, buffering: p.buffering, stats: p.stats });
                   }
                 }
                 return true;
@@ -1332,7 +1295,9 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           voiceWorkletNode.port.onmessage = ev => {
             const m = ev.data;
             if (!m) return;
-            if (m.kind === "mic" && m.samples) {
+            if (m.kind === "pos") {
+              onPlayoutPosition(m);
+            } else if (m.kind === "mic" && m.samples) {
               if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN || micMuted) return;
               voiceWs.send(JSON.stringify({ type: "input_audio_buffer.append", audio: float32ToPCM16Base64(m.samples) }));
             }
@@ -1346,6 +1311,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       }
       if (!usedWorklet) {
         voiceProcNode = voiceAudioCtx.createScriptProcessor(1024, 1, 1);
+        const playout = fallbackPlayout = new HeyDivePlayout(VOICE_RATE);
         let fallbackAcc = [];
         voiceProcNode.onaudioprocess = ev => {
           if (micReady && voiceWs && voiceWs.readyState === WebSocket.OPEN && !micMuted) {
@@ -1357,7 +1323,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             }
           }
           const out = ev.outputBuffer.getChannelData(0);
-          fbPullOutput(out, voiceAudioCtx.sampleRate);
+          playout.pull(out, voiceAudioCtx.sampleRate);
+          onPlayoutPosition(playout);
         };
         if (micReady && voiceSourceNode) {
           voiceSourceNode.connect(voiceProcNode);
@@ -1373,18 +1340,17 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         handleTranscriptMessage(msg);
         if (msg.type === "session.created") {
           activeSessionId = (msg.session && msg.session.id) || "";
+          startMetrics();
           playEarcon("ready");
           post("session_meta", { sessionId: activeSessionId, heartbeatSec: 10, initialBilledSec: 10 });
           post("dc_open");
           post("ready");
         } else if (msg.type === "response.audio.delta" || msg.type === "response.output_audio.delta") {
-          meterFallbackPeak = Math.max(meterFallbackPeak, 0.52);
           startAudioMeter();
-          playPCM16Base64(msg.delta || msg.audio);
+          // Frames of an interrupted reply can still be in flight.
+          if (!msg.response_id || msg.response_id !== captions.deadId) playPCM16Base64(msg.delta || msg.audio);
         } else if (msg.type === "response.audio.done" || msg.type === "response.output_audio.done") {
           flushVoicePlayback();
-        } else if (msg.type === "input_audio_buffer.speech_started") {
-          clearVoicePlayback();
         } else if (msg.type === "error") {
           const code = (msg.error && msg.error.code) || "";
           if (!isFatalVoiceErrorCode(code)) return;
@@ -1401,11 +1367,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         type: "session.update",
         session: { voice: voiceName, input_audio_format: "pcm16", output_audio_format: "pcm16" }
       }));
+      earlyMessages.forEach(ev => openedWs.onmessage(ev));
     }
 
     window.heydiveDisconnect = async function(baseUrl, apiKey, skipHangup = false) {
       const disconnectSeq = ++connectSeq;
-      if (pumpTimer) { clearInterval(pumpTimer); pumpTimer = null; }
+      stopFrameFeed();
+      stopMetrics();
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
       hbFailCount = 0;
       const wasVoice = activeSessionMode.value === "voice";
@@ -1501,9 +1469,6 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         results,
         held_modifiers: heldModifiers || []
       });
-      // Immediately push the freshest desktop frame after executing UI actions so AI stays aligned.
-      pumpFrameOnce();
-      setTimeout(pumpFrameOnce, 55);
     };
 
     window.heydiveConnect = async function(cfg) {
@@ -1529,17 +1494,15 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
         activeSessionMode.value = "screen";
         micMuted = !!cfg.muted;
-        lastFrameSeq = 0;
         canvas.width = cfg.width || 1280;
         canvas.height = cfg.height || 800;
         ctx2d.fillStyle = "#111";
         ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-        await pumpFrameOnce();
-        if (await abortIfStale()) return;
-
-        pumpTimer = setInterval(pumpFrameOnce, 50);
+        startFrameFeed(mySeq);
         if (!canvas.captureStream) throw new Error("WebRTC media capture unavailable");
-        localCanvasStream = canvas.captureStream(15);
+        // No frame rate here: a fixed capture tick discards whatever changed just before the screen
+        // went still, and the peer keeps looking at an outdated picture.
+        localCanvasStream = canvas.captureStream();
         canvasStream = localCanvasStream;
 
         const candidates = Array.from(new Set(
@@ -1671,7 +1634,9 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
               params.degradationPreference = "maintain-resolution";
               if (!params.encodings || !params.encodings.length) params.encodings = [{}];
               params.encodings[0].maxBitrate = 1800000;
-              params.encodings[0].maxFramerate = 15;
+              // Capture already runs at 15 fps. An encoder cap at the same rate would randomly discard
+              // a frame that arrives a little early, including the last one before the screen settles.
+              params.encodings[0].maxFramerate = 30;
               sender.setParameters(params).catch(() => {});
             }
           } catch {}
@@ -1682,6 +1647,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         localDc.onopen = () => {
           if (isStale(mySeq)) return;
           startTime = performance.now();
+          startMetrics();
           post("dc_open");
         };
         localDc.onmessage = (e) => {
@@ -1691,15 +1657,23 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           if (ev.type === "session.created") {
             post("ready");
           } else if (ev.type === "computer.commands") {
-            const updates = (ev.updates || []).filter(u => u && u.op === "ready" && u.command_id && !seen.has(u.command_id));
-            if (!updates.length) return;
+            const all = (ev.updates || []).filter(u => u && u.command_id);
+            all.forEach(u => countMetric("op_" + (["begin", "delta", "ready", "cancelled"].includes(u.op) ? u.op : "other")));
+            const cancelled = all.filter(u => u.op === "cancelled").map(u => u.command_id);
+            const updates = all.filter(u => u.op === "ready" && !seen.has(u.command_id));
+            if (!updates.length && !cancelled.length) return;
             updates.forEach(u => seen.add(u.command_id));
+            cancelled.forEach(id => seen.add(id));
             post("commands", {
               updates,
+              cancelled,
               vw: canvas.width,
               vh: canvas.height,
               elapsedUs: Math.round((performance.now() - startTime) * 1000)
             });
+          } else if (ev.type === "audio_clear") {
+            muteRemoteTail();
+            post("barge_in");
           } else if (ev.type === "error") {
             const msg = (ev.error && ev.error.message) || ev.message || "Realtime protocol error";
             post("error", { message: msg });
@@ -1813,7 +1787,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         const initBilledSec = (data.heyroute && data.heyroute.initial_billed_sec) || hbSec;
 
         if (await abortIfStale()) return;
-        await localPc.setRemoteDescription({ type: "answer", sdp: ans });
+        await localPc.setRemoteDescription({ type: "answer", sdp: withStartBitrate(ans) });
         if (await abortIfStale()) return;
 
         activeSessionId = acquiredSid;

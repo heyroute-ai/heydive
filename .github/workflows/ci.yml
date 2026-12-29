@@ -67,6 +67,9 @@ jobs:
               assert cfg_ver == tag_ver, f"tag version {tag_ver} != macOS version {cfg_ver}"
           print(f"Verified macOS version: {cfg_ver}")
           PY
+      - name: Run Self Tests
+        run: swift run --package-path apps/macos HeyDiveSelfTest
+
       - name: Package Release Archive & Checksum
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

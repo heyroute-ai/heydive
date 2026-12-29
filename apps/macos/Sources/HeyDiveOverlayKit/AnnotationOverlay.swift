@@ -23,7 +23,7 @@ public struct OverlayStroke {
         self.lineWidth = lineWidth
         self.isHighlighter = isHighlighter
         self.createdAt = now
-        self.drawDuration = min(0.36, max(0.16, Double(points.count) * 0.011))
+        self.drawDuration = min(0.22, max(0.12, Double(points.count) * 0.008))
         self.expiresAt = now + 6.8
     }
 }
@@ -59,10 +59,10 @@ public struct OverlayShape {
             self.drawDuration = 0.56
             self.expiresAt = now + 0.56
         case .box:
-            self.drawDuration = 0.22
+            self.drawDuration = 0.16
             self.expiresAt = now + 6.8
         case .line, .arc, .polyline:
-            self.drawDuration = 0.26
+            self.drawDuration = 0.18
             self.expiresAt = now + 6.8
         }
     }
@@ -482,7 +482,7 @@ public final class AnnotationCanvasView: NSView {
                 }
 
             case let .box(rect, filled):
-                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.12, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
+                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.06, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
                 guard alpha > 0.005 else { continue }
                 let p = easeOutBack(CGFloat((now - sh.createdAt) / max(0.01, sh.drawDuration)))
                 let scale = 0.94 + 0.06 * p
@@ -511,7 +511,7 @@ public final class AnnotationCanvasView: NSView {
                 ctx.restoreGState()
 
             case let .line(from, to, arrowHead):
-                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.08, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
+                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.05, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
                 guard alpha > 0.005 else { continue }
                 let p = easeOutCubic(CGFloat((now - sh.createdAt) / max(0.01, sh.drawDuration)))
                 let tip = CGPoint(x: from.x + (to.x - from.x) * p, y: from.y + (to.y - from.y) * p)
@@ -551,7 +551,7 @@ public final class AnnotationCanvasView: NSView {
                 ctx.restoreGState()
 
             case let .arc(center, radius, startDeg, endDeg):
-                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.08, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
+                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.05, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
                 guard alpha > 0.005 else { continue }
                 let p = easeOutCubic(CGFloat((now - sh.createdAt) / max(0.01, sh.drawDuration)))
                 let curEnd = startDeg + (endDeg - startDeg) * p
@@ -566,7 +566,7 @@ public final class AnnotationCanvasView: NSView {
                 ctx.restoreGState()
 
             case let .polyline(pts, closed):
-                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.08, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
+                let alpha = fadeAlpha(now: now, createdAt: sh.createdAt, fadeIn: 0.05, expiresAt: sh.expiresAt, fadeOut: strokeFadeDuration)
                 guard alpha > 0.005 else { continue }
                 let p = easeOutCubic(CGFloat((now - sh.createdAt) / max(0.01, sh.drawDuration)))
                 let animPts = progressivePoints(pts, progress: p)
@@ -608,8 +608,8 @@ public final class AnnotationCanvasView: NSView {
         // 4. Non-overlapping frosted glass callout cards with rounded SF Pro / PingFang typography & spring motion
         var placedRects: [NSRect] = []
         for c in cards {
-            let inDur: TimeInterval = 0.24
-            let alpha = fadeAlpha(now: now, createdAt: c.createdAt, fadeIn: 0.16, expiresAt: c.expiresAt, fadeOut: cardFadeDuration)
+            let inDur: TimeInterval = 0.16
+            let alpha = fadeAlpha(now: now, createdAt: c.createdAt, fadeIn: 0.09, expiresAt: c.expiresAt, fadeOut: cardFadeDuration)
             guard alpha > 0.01 else { continue }
 
             let enterT = min(1.0, CGFloat((now - c.createdAt) / inDur))
