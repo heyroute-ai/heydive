@@ -40,6 +40,7 @@ public enum HeyDiveConfigStore {
     ]
     public static let bundleIdentifier = "ai.heyroute.heydive"
     public static let defaultEndpoint = "https://cn.heydive.work"
+    public static let defaultSite = "https://heyroute.cn"
     public static let domesticSignalingPool: [String] = [
         "https://cn.heydive.work",
         "https://cn.heydive.shop",
@@ -177,6 +178,23 @@ public enum HeyDiveConfigStore {
             return normalizeEndpoint(saved)
         }
         return defaultEndpoint
+    }
+
+    /// The site whose account signs in. `"site"` in config.json overrides it, for local development.
+    public static func loadSite() -> String {
+        guard let raw = loadConfigObject()["site"] as? String else { return defaultSite }
+        let site = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ \n\t"))
+        return site.hasPrefix("https://") || site.hasPrefix("http://127.0.0.1:") ? site : defaultSite
+    }
+
+    /// Stores a key issued by the browser sign-in. A key must not be sent to a gateway that did not
+    /// issue it, so an address outside HeyRoute goes back to the default one.
+    public static func saveSignedInKey(_ key: String) {
+        let endpoint = loadEndpoint()
+        let host = URL(string: endpoint)?.host?.lowercased() ?? ""
+        let known = host == "127.0.0.1" || host == "localhost" || domesticSignalingPool.contains(endpoint)
+            || ["heyroute.cn", "heyroute.net", "heyroute.ai"].contains { host == $0 || host.hasSuffix("." + $0) }
+        save(endpoint: known ? endpoint : defaultEndpoint, apiKey: key)
     }
 
     public static func loadAPIKey() -> String {

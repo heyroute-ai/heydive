@@ -7,6 +7,7 @@ import HeyDiveInputEngine
 
 public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     private enum ActiveStep: Equatable {
+        case signIn
         case credentials
         case screenRecording
         case accessibility
@@ -35,6 +36,9 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     private var lastScreenProbeUptime: TimeInterval = 0
     private var waitingForAXToggle = false
     private var forceCredentialsMode = false
+    private var enterKeyManually = false
+    private var login: BrowserLogin?
+    private var loginError = ""
     private var manualInspectionMode = false
     private var connectOnFinish = false
     private var isAutoClosing = false
@@ -58,6 +62,8 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         connectOnFinish = connectAfterFinish
         forceCredentialsMode = forceEditCredentials
         manualInspectionMode = manualInspection
+        enterKeyManually = false
+        loginError = ""
 
         if panel == nil {
             buildPanel()
@@ -67,15 +73,8 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         evaluateAndRenderStep()
         positionBelowCapsule()
 
-        if forceCredentialsMode || HeyDiveConfigStore.loadAPIKey().isEmpty {
-            NSApp.setActivationPolicy(.regular)
-            panel?.allowKeyFocus = true
-            panel?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        } else {
-            panel?.allowKeyFocus = false
-            panel?.orderFrontRegardless()
-        }
+        panel?.allowKeyFocus = false
+        panel?.orderFrontRegardless()
 
         startPolling()
     }
@@ -87,6 +86,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
 
     public func close() {
         stopPolling()
+        stopLogin()
         waitingForScreenToggle = false
         waitingForAXToggle = false
         forceCredentialsMode = false
@@ -292,7 +292,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         let skippedAX = HeyDivePermissionManager.didUserSkipAccessibility()
 
         if forceCredentialsMode || !hasKey {
-            renderStep(.credentials)
+            renderStep(enterKeyManually ? .credentials : .signIn)
             return
         }
 
@@ -317,6 +317,23 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     private func renderStep(_ step: ActiveStep) {
         currentStep = step
         switch step {
+        case .signIn:
+            credContainer.isHidden = true
+            actionContainer.isHidden = false
+            stepBadgeLabel.stringValue = "登录"
+            stepBadgeLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.82, blue: 0.98, alpha: 1)
+            if login != nil {
+                titleLabel.stringValue = "请在浏览器里点「允许并登录」"
+                bodyLabel.stringValue = "确认后这里会自动继续，不用复制任何内容。"
+                setPrimaryButtonTitle("重新打开浏览器", green: false)
+                secondaryBtn.title = "取消"
+            } else {
+                titleLabel.stringValue = "登录后即可开始使用"
+                bodyLabel.stringValue = loginError.isEmpty ? "会打开浏览器，用你的 HeyRoute 账户确认一次。没有账户可以当场注册。" : loginError
+                setPrimaryButtonTitle(loginError.isEmpty ? "用浏览器登录" : "重新登录", green: true)
+                secondaryBtn.title = "手动填写 API Key…"
+            }
+
         case .credentials:
             credContainer.isHidden = false
             actionContainer.isHidden = true
@@ -366,7 +383,7 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
             titleLabel.stringValue = "所有核心权限均已就绪"
             bodyLabel.stringValue = "屏幕录制：已开启 ✓   辅助功能：已开启 ✓   麦克风：\(micOK ? "已开启 ✓" : "首次通话时自动询问")"
             setPrimaryButtonTitle("完成并收起", green: true)
-            secondaryBtn.title = "修改接入线路与 API Key…"
+            secondaryBtn.title = "重新登录或更换 API Key…"
         }
     }
 
@@ -420,6 +437,9 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     @objc private func onPrimaryAction() {
         guard let step = currentStep else { return }
         switch step {
+        case .signIn:
+            startLogin()
+
         case .credentials:
             onSaveCredentials()
 
@@ -450,6 +470,14 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
     @objc private func onSecondaryAction() {
         guard let step = currentStep else { return }
         switch step {
+        case .signIn:
+            if login != nil {
+                stopLogin()
+                renderStep(.signIn)
+            } else {
+                showKeyForm()
+            }
+
         case .credentials:
             close()
 
@@ -471,13 +499,69 @@ public final class OnboardingWizardWindow: NSObject, NSWindowDelegate {
         case .statusOverview:
             manualInspectionMode = false
             forceCredentialsMode = true
-            syncCredentialFields()
-            NSApp.setActivationPolicy(.regular)
-            panel?.allowKeyFocus = true
-            panel?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            renderStep(.credentials)
+            enterKeyManually = false
+            renderStep(.signIn)
         }
+    }
+
+    // MARK: - Browser sign-in
+
+    private func startLogin() {
+        if let url = login?.url {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        loginError = ""
+        let login = BrowserLogin(
+            site: HeyDiveConfigStore.loadSite(),
+            device: Host.current().localizedName ?? "Mac"
+        )
+        let started = login.start { [weak self, weak login] outcome in
+            guard let self, let login, self.login === login else { return }
+            self.login = nil
+            self.finishLogin(outcome)
+        }
+        if started, let url = login.url, NSWorkspace.shared.open(url) {
+            self.login = login
+            HeyDiveLogger.info("login.browser_opened")
+        } else {
+            login.cancel()
+            loginError = "没能打开浏览器，请重试，或手动填写 API Key。"
+        }
+        renderStep(.signIn)
+    }
+
+    private func stopLogin() {
+        let current = login
+        login = nil
+        current?.cancel()
+    }
+
+    private func finishLogin(_ outcome: BrowserLogin.Outcome) {
+        switch outcome {
+        case let .success(apiKey):
+            HeyDiveConfigStore.saveSignedInKey(apiKey)
+            HeyDiveLogger.info("login.succeeded")
+            forceCredentialsMode = false
+            evaluateAndRenderStep()
+        case .cancelled:
+            HeyDiveLogger.info("login.cancelled")
+            renderStep(.signIn)
+        case let .failed(message):
+            HeyDiveLogger.error("login.failed", fields: ["message": message])
+            loginError = message
+            renderStep(.signIn)
+        }
+    }
+
+    private func showKeyForm() {
+        enterKeyManually = true
+        syncCredentialFields()
+        NSApp.setActivationPolicy(.regular)
+        panel?.allowKeyFocus = true
+        panel?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        renderStep(.credentials)
     }
 
     private func relaunchAppForScreenPermission() {
