@@ -1391,6 +1391,7 @@ async fn run_session(
 
         let mut resp_res = http
             .post(&primary_url)
+            .header("X-Heyroute-Media-Paths", "1")
             .header("Authorization", format!("Bearer {}", params.api_key))
             .json(&body)
             .send()

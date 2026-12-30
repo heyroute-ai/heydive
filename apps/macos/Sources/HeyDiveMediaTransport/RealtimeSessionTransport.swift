@@ -1910,6 +1910,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKScr
             let r = await fetchWithTimeout(cand + "/v1/skydive/sessions", {
               method: "POST",
               headers: {
+                "X-Heyroute-Media-Paths": "1",
                 "Content-Type": "application/json",
                 "Authorization": "Bearer " + cfg.apiKey,
                 "X-Heyroute-Realtime-Voice": voiceName

@@ -24,7 +24,7 @@ public struct HeyDiveVoiceOption: Equatable {
 }
 
 public enum HeyDiveConfigStore {
-    public static let version = "0.5.1"
+    public static let version = "0.6.0"
     /// Ed25519 key that signs `latest.json` (scripts/make-update-manifest.mjs). Empty turns updating off.
     public static let updatePublicKey = "FIuLeuVEnZKxYwrxoCcJqKkDjH9zj5HtMUAedlojcf0="
     public static let defaultVoice = "marin"
