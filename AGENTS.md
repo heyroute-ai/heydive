@@ -22,6 +22,9 @@ HeyDive is an open-source, cross-platform native desktop co-pilot featuring a fu
    - Windows / Rust: run `cargo check --manifest-path apps/windows/Cargo.toml` when modifying Windows modules.
    - Windows UI code (`capsule.rs`) only compiles on Windows. A local check on another OS does not cover it; wait for CI.
    - One-click update: `./apps/macos/scripts/test-update.sh` and, on Windows, `./apps/windows/scripts/test-update.ps1`. They update a throwaway copy of the real app from a local server, including a new version that cannot start.
+5. **Cross-Platform Parity & Testable Core**: Keep platform-agnostic state machines, config sanitization (strip BOM, quotes, and whitespace), and copy formatting in pure Rust/Swift testable modules rather than growing `apps/windows/src/capsule.rs`; verify feature parity across macOS and Windows and pass Windows CI (`cargo check`) before tagging a `v*` release.
+6. **Embedded JS & User-Facing Copy Hygiene**: Validate embedded `WKWebView` JavaScript for undefined symbols before shipping, classify upstream non-fatal warnings so they do not tear down active sessions, and never surface raw engineering jargon (`STT`, `builder error`, `SQLSTATE`) in user-facing UI prompts.
+7. **Bare-Network Connectivity Verification**: Validate direct/relay connectivity claims on a bare network with system proxies and virtual TUN interfaces disabled, and probe UDP paths with `>= 1300B` payloads rather than 64-byte STUN packets alone to catch tunnel MTU blackholes.
 
 ## Releases
 
