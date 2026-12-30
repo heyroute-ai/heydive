@@ -339,22 +339,22 @@ private final class WebSocketLink: NSObject, URLSessionWebSocketDelegate {
 }
 
 /// The few parts of STUN (RFC 8489) and ICE (RFC 8445) needed to check a path.
-package enum STUN {
+public enum STUN {
     private static let cookie: [UInt8] = [0x21, 0x12, 0xA4, 0x42]
 
-    package static func isMessage(_ data: Data) -> Bool {
+    public static func isMessage(_ data: Data) -> Bool {
         data.count >= 20 && data[data.startIndex] & 0xC0 == 0 && data.dropFirst(4).prefix(4).elementsEqual(cookie)
     }
 
-    package static func isResponse(_ data: Data) -> Bool {
+    public static func isResponse(_ data: Data) -> Bool {
         isMessage(data) && data[data.startIndex] == 0x01 && data[data.startIndex + 1] == 0x01
     }
 
-    package static func transactionId(_ data: Data) -> Data? {
+    public static func transactionId(_ data: Data) -> Data? {
         isMessage(data) ? Data(data.dropFirst(8).prefix(12)) : nil
     }
 
-    package static func check(username: String, password: String) -> (Data, Data) {
+    public static func check(username: String, password: String) -> (Data, Data) {
         let tx = Data((0..<12).map { _ in UInt8.random(in: 0...255) })
         var message = Data([0x00, 0x01, 0x00, 0x00]) + cookie + tx
         func append(_ type: UInt16, _ value: Data) {
@@ -379,7 +379,7 @@ package enum STUN {
         return (tx, message)
     }
 
-    package static func crc32(_ data: Data) -> UInt32 {
+    public static func crc32(_ data: Data) -> UInt32 {
         ~data.reduce(~UInt32(0)) { crc, byte in
             (0..<8).reduce(crc ^ UInt32(byte)) { c, _ in c & 1 == 1 ? (c >> 1) ^ 0xEDB8_8320 : c >> 1 }
         }
@@ -418,13 +418,13 @@ struct Endpoint: Hashable {
 }
 
 /// The parts of an SDP offer/answer pair the path layer needs.
-package enum PathSDP {
-    package static func attribute(_ name: String, in sdp: String) -> String? {
+public enum PathSDP {
+    public static func attribute(_ name: String, in sdp: String) -> String? {
         lines(sdp).first { $0.hasPrefix("a=\(name):") }.map { String($0.dropFirst(name.count + 3)) }
     }
 
     /// UDP host candidates of an answer. A gateway that does not list paths still names its relay here.
-    package static func hosts(in answer: String) -> [String] {
+    public static func hosts(in answer: String) -> [String] {
         var seen: [String] = []
         for line in lines(answer) where line.hasPrefix("a=candidate:") {
             let f = line.split(separator: " ").map(String.init)
@@ -435,7 +435,7 @@ package enum PathSDP {
     }
 
     /// The same answer with a loopback port as the only way to reach the peer.
-    package static func pointing(_ answer: String, to port: UInt16) -> String {
+    public static func pointing(_ answer: String, to port: UInt16) -> String {
         var out: [String] = [], placed = false
         for line in lines(answer) {
             if line.hasPrefix("m=") { placed = false }
