@@ -184,8 +184,7 @@ final class PathBench: NSObject, NSApplicationDelegate, WKScriptMessageHandler {
         window.contentView!.addSubview(bridge.webView)
         window.orderFrontRegardless()
         gateway.onOffer = { [weak self] offer, reply in
-            // The peer must not learn our addresses, or it would reach us directly, around the paths.
-            let offer = offer.components(separatedBy: "\r\n").filter { !$0.hasPrefix("a=candidate:") }.joined(separator: "\r\n")
+            let offer = withoutCandidates(offer)
             DispatchQueue.main.async {
                 self?.upstream.callAsyncJavaScript("return await window.benchAnswer(offer)", arguments: ["offer": offer], in: nil, in: .page) { r in
                     guard let self = self, case let .success(v) = r, let sdp = v as? String else { fail("upstream answer failed: \(r)") }
@@ -227,10 +226,8 @@ final class PathBench: NSObject, NSApplicationDelegate, WKScriptMessageHandler {
             }.resume()
             return
         }
-        let hosts = answer.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("a=candidate:") }.map { $0.split(separator: " ") }
-        guard let c = hosts.first(where: { $0[2].lowercased() == "udp" }), let port = UInt16(c[5]) else { fail("no UDP candidate in the answer") }
-        let ip = c[4].hasSuffix(".local") || c[4].contains(":") ? "127.0.0.1" : String(c[4])
-        let target = startRelay(target: FaultyLink.address(ip, port))
+        guard let port = candidatePort(answer) else { fail("no UDP candidate in the answer") }
+        let target = startRelay(target: FaultyLink.address("127.0.0.1", port))
         links = (0..<2).map { _ in FaultyLink(target: target, cut: false) }
         let ws = FakeBridge(target: target)
         bridge443 = ws

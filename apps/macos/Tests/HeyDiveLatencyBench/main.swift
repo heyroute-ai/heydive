@@ -11,6 +11,7 @@ import WebKit
 // receiving peer reports when that id is actually visible.
 //
 //   swift run -c release HeyDiveLatencyBench          # screen frames and commands (~45 s)
+//   swift run -c release HeyDiveLatencyBench multipath  # the first run again, through the path layer
 //   swift run -c release HeyDiveLatencyBench voice    # speech and captions (~35 s, silent)
 //   swift run -c release HeyDiveLatencyBench paths      # links die one by one, then all (~35 s)
 //   swift run -c release HeyDiveLatencyBench reconnect  # the first two paths are dead (~10 s)
@@ -243,13 +244,14 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         window.contentView!.addSubview(bridge.webView)
         window.orderFrontRegardless()
         gateway.onOffer = { [weak self] offer, reply in
+            let offer = self?.multipath == true ? withoutCandidates(offer) : offer
             DispatchQueue.main.async {
                 self?.upstream.callAsyncJavaScript("return await window.benchAnswer(offer)", arguments: ["offer": offer], in: nil, in: .page) { r in
                     guard let self = self, case let .success(v) = r, let sdp = v as? String else { fail("upstream answer failed: \(r)") }
                     self.offers += 1
                     // A peer that is gone answers nothing: the same as a relay path that drops every packet.
                     if self.offers <= self.deadPaths { self.upstream.evaluateJavaScript("pc.close()", completionHandler: nil) }
-                    reply(sdp, [])
+                    reply(sdp, self.multipath ? Self.twoPaths(sdp) : [])
                 }
             }
         }
@@ -263,6 +265,13 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
             if self?.started != true { fail("session never became ready") }
         }
+    }
+
+    /// `multipath`: the same run through the path layer, to see what it costs.
+    private let multipath = CommandLine.arguments.contains("multipath")
+    private static func twoPaths(_ answer: String) -> [[String: String]] {
+        guard let port = candidatePort(answer) else { fail("no UDP candidate in the answer") }
+        return ["a", "b"].map { ["id": $0, "udp": "127.0.0.1:\(port)"] }
     }
 
     @discardableResult
@@ -356,6 +365,16 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         row("command.arrival", commandMs)
         exit(0)
     }
+}
+
+/// The peer must not learn our addresses, or it would reach us directly, around the paths.
+func withoutCandidates(_ sdp: String) -> String {
+    sdp.components(separatedBy: "\r\n").filter { !$0.hasPrefix("a=candidate:") }.joined(separator: "\r\n")
+}
+
+func candidatePort(_ sdp: String) -> UInt16? {
+    sdp.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("a=candidate:") }.map { $0.split(separator: " ") }
+        .first { $0[2].lowercased() == "udp" }.flatMap { UInt16($0[5]) }
 }
 
 func fail(_ msg: String) -> Never {
