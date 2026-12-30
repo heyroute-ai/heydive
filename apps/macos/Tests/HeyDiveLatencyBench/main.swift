@@ -12,13 +12,14 @@ import WebKit
 //
 //   swift run -c release HeyDiveLatencyBench          # screen frames and commands (~45 s)
 //   swift run -c release HeyDiveLatencyBench voice    # speech and captions (~35 s, silent)
+//   swift run -c release HeyDiveLatencyBench paths      # links die one by one, then all (~35 s)
 //   swift run -c release HeyDiveLatencyBench reconnect  # the first two paths are dead (~10 s)
 //
 // Timings use the wall clock of one machine (1 ms resolution) and include local H.264
 // encode/decode plus up to one display refresh on the receiving side.
 
-private let frameWidth = 1280
-private let frameHeight = 800
+let frameWidth = 1280
+let frameHeight = 800
 private let barcodeBits = 16
 private let barcodeCell = 40
 
@@ -32,7 +33,7 @@ func percentile(_ values: [Double], _ p: Double) -> Double {
 
 /// Desktop-like synthetic screen: a page of text-sized marks, a barcode row, and a small area that
 /// changes with every id.
-private final class SyntheticScreen {
+final class SyntheticScreen {
     private var luma: [UInt8]
     private let useBGRA = ProcessInfo.processInfo.environment["BENCH_PIXEL_FORMAT"] == "bgra"
 
@@ -100,10 +101,12 @@ private final class SyntheticScreen {
 }
 
 /// Local signaling endpoint: hands the client's offer to the fake upstream peer.
-private final class FakeGateway {
+final class FakeGateway {
     private var listener: NWListener!
     private let queue = DispatchQueue(label: "bench.gateway")
-    var onOffer: ((String, @escaping (String) -> Void) -> Void)?
+    var onOffer: ((String, @escaping (String, [[String: String]]) -> Void) -> Void)?
+    private(set) var contexts: [String] = []
+    var isCut = false
 
     func start(_ ready: @escaping (UInt16) -> Void) {
         listener = try! NWListener(using: .tcp, on: .any)
@@ -112,6 +115,7 @@ private final class FakeGateway {
         }
         listener.newConnectionHandler = { [weak self] c in
             guard let self = self else { return }
+            if self.isCut { c.cancel(); return }
             c.start(queue: self.queue)
             self.read(c, Data())
         }
@@ -140,8 +144,9 @@ private final class FakeGateway {
         if head.hasPrefix("POST"), head.contains("/v1/skydive/sessions HTTP"),
            let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
            let offer = (obj["transport"] as? [String: Any])?["sdp"] as? String {
-            onOffer?(offer) { answer in
-                self.reply(c, ["transport": ["sdp": answer], "heyroute": ["session_id": "bench", "heartbeat_interval_sec": 10]])
+            contexts.append(((obj["session"] as? [String: Any])?["context"] as? String) ?? "")
+            onOffer?(offer) { answer, paths in
+                self.reply(c, ["transport": ["sdp": answer], "heyroute": ["session_id": "bench", "heartbeat_interval_sec": 10, "media_paths": paths]])
             }
             return
         }
@@ -156,7 +161,7 @@ private final class FakeGateway {
     }
 }
 
-private let upstreamHTML = """
+let upstreamHTML = """
 <!doctype html><html><body><video id="v" autoplay muted playsinline></video><script>
 const post = (o) => window.webkit.messageHandlers.bench.postMessage(o);
 let pc, dc, last = -1;
@@ -170,6 +175,7 @@ function readId(v) {
   return id;
 }
 window.benchAnswer = async (offer) => {
+  if (pc) pc.close();
   pc = new RTCPeerConnection();
   dc = pc.createDataChannel("oai-events", { negotiated: true, id: 0, ordered: true });
   dc.onopen = () => dc.send(JSON.stringify({ type: "session.created" }));
@@ -243,7 +249,7 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
                     self.offers += 1
                     // A peer that is gone answers nothing: the same as a relay path that drops every packet.
                     if self.offers <= self.deadPaths { self.upstream.evaluateJavaScript("pc.close()", completionHandler: nil) }
-                    reply(sdp)
+                    reply(sdp, [])
                 }
             }
         }
@@ -360,6 +366,7 @@ func fail(_ msg: String) -> Never {
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 private let bench: NSObject & NSApplicationDelegate =
-    CommandLine.arguments.contains("voice") ? VoiceBench() : Bench()
+    CommandLine.arguments.contains("voice") ? VoiceBench()
+    : CommandLine.arguments.contains("paths") ? PathBench() : Bench()
 app.delegate = bench
 app.run()

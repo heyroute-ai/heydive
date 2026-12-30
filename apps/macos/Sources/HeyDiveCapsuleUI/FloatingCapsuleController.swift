@@ -1414,6 +1414,18 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             if isConnecting && !isConnected {
                 islandVM.statusToast = "换线重连"
             }
+        case let .sessionResuming(attempt, reason):
+            HeyDiveLogger.warn("session.resuming", fields: ["session_id": activeSessionId, "attempt": attempt, "reason": reason])
+            cancelHandshakeTimers()
+            // Nobody can see or stop what is still queued, so none of it may run after the gap.
+            let engine = inputEngine
+            commandSequencer.cancelAll { engine.releaseAll() }
+            overlayPanel.canvas.clearImmediately()
+            showTemporaryStatus("正在恢复", duration: 40)
+        case let .pathChanged(id, reason, rttMs):
+            HeyDiveLogger.info("session.path", fields: [
+                "session_id": activeSessionId, "path": id, "reason": reason, "rtt_ms": Int(rttMs)
+            ])
         case .dataChannelOpen:
             HeyDiveLogger.info("session.dc_open", fields: ["session_id": activeSessionId])
             if isConnecting && !isConnected {
@@ -1464,6 +1476,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 if currentMode == .voice {
                     showTemporaryStatus("请说话", duration: 1.2)
                 }
+            } else {
+                showTemporaryStatus("已恢复", duration: 1.6)
             }
         case let .audioLevel(level):
             if isConnected || isConnecting {
@@ -1512,6 +1526,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                 short = "会话已断"
             } else if msg.contains("分组") {
                 short = "分组不支持"
+            } else if msg.contains("连接断开") {
+                short = "连接断开"
             } else if msg.contains("超时") {
                 short = "握手超时"
             } else if msg.contains("心跳") {

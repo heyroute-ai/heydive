@@ -2,13 +2,14 @@ use crate::audio::AudioPipeline;
 use crate::capture::{percentile, ScreenCapturePipeline};
 use crate::config;
 use crate::logger;
+use crate::path_mux::{self, PathEvent, PathMux};
 use crate::video::{self, VideoControl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
@@ -36,7 +37,6 @@ use webrtc::track::track_local::TrackLocal;
 
 const MAX_DC_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_USER_TEXT_BYTES: usize = 8 * 1024;
-const ICE_DISCONNECT_GRACE_SECS: u64 = 6;
 const HEARTBEAT_CONSECUTIVE_FAIL_LIMIT: u32 = 3;
 /// Some UDP flows to the relay are black-holed. A new attempt uses new local and relay ports, and
 /// a session that never became ready is not billed, so reconnecting is free for the user.
@@ -47,6 +47,18 @@ const ICE_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Once ICE is up the session is normally ready within 4 seconds.
 const RETRY_READY_TIMEOUT: Duration = Duration::from_secs(6);
 const FINAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Port 443 needs a TCP and a TLS handshake before the first check can even be sent.
+const MULTIPATH_ICE_TIMEOUT: Duration = Duration::from_millis(4000);
+/// webrtc-rs itself reports "disconnected" 5 s after the last answer.
+const LIVE_DISCONNECT_GRACE: Duration = Duration::from_millis(1500);
+const RESUME_WINDOW: Duration = Duration::from_secs(30);
+/// How long a path may take to answer once the network is back.
+const RECOVERY_CHECK: Duration = Duration::from_millis(700);
+/// A live session that keeps losing its network this often within `RESUME_MEMORY` will not stay up.
+const MAX_RESUMES: u32 = 5;
+const RESUME_MEMORY: Duration = Duration::from_secs(600);
+/// The clock jumped: the computer was asleep, and nobody expects it to be controlled on wake-up.
+const SLEEP_GAP: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBootstrapRequest {
@@ -74,7 +86,10 @@ pub enum TransportEvent {
         total_billed_sec: u64,
         status_code: u16,
     },
+    /// Also sent when a session that lost its network is running again.
     Ready,
+    /// A running session lost every path; it is being recovered or replaced by one that continues it.
+    SessionResuming,
     Disconnected {
         session_id: String,
         total_billed_sec: u64,
@@ -132,6 +147,60 @@ impl Drop for DoneSignalGuard {
 enum SessionOutcome {
     Finished,
     RetryTransport,
+    /// A running session is gone for good; start another one that continues it.
+    Resume,
+    /// Could not reach the gateway while resuming.
+    RetryResume,
+}
+
+struct Resume {
+    count: u32,
+    until: Instant,
+}
+
+impl Resume {
+    fn recent(previous: Option<&Self>) -> u32 {
+        previous.filter(|r| r.until.elapsed() < RESUME_MEMORY).map_or(0, |r| r.count)
+    }
+}
+
+/// What happened so far, so that a session rebuilt after a network loss can carry on.
+#[derive(Default)]
+struct SessionLog(VecDeque<(&'static str, String)>);
+
+impl SessionLog {
+    fn remember(&mut self, who: &'static str, line: String) {
+        self.0.push_back((who, line));
+        // Capped separately: a burst of drawing commands must not push out what the user asked for.
+        let cap = if who == "user" { 8 } else { 12 };
+        if self.0.iter().filter(|e| e.0 == who).count() > cap {
+            if let Some(oldest) = self.0.iter().position(|e| e.0 == who) {
+                self.0.remove(oldest);
+            }
+        }
+    }
+
+    fn command(&mut self, command: &Value) {
+        let field = |name: &str| command.get(name).and_then(|v| v.as_str()).unwrap_or("");
+        let kind = field("type").trim_start_matches("computer.");
+        let detail: String = [field("text"), field("keys")].concat().chars().take(80).collect();
+        let line = match (kind, detail.is_empty()) {
+            ("text", _) => format!("typed {} characters", field("text").chars().count()),
+            (_, true) => kind.to_string(),
+            _ => format!("{} {:?}", kind, detail),
+        };
+        self.remember("assistant", format!("did {}", line));
+    }
+
+    fn context(&self) -> String {
+        let events: Vec<String> = self.0.iter().map(|(who, line)| format!("{} {}", who, line)).collect();
+        let events = if events.is_empty() {
+            String::new()
+        } else {
+            format!(" Most recent events, oldest first: {}.", events.join("; "))
+        };
+        format!(" The connection dropped and this session continues the previous one.{} Look at the current screen before acting, do not repeat actions that already took effect, and carry on from there.", events)
+    }
 }
 
 enum AbortSignal {
@@ -140,6 +209,7 @@ enum AbortSignal {
     IceRecovered,
     PcDisconnected,
     PcRecovered,
+    PathsLost,
 }
 
 impl RealtimeSessionHandle {
@@ -354,11 +424,26 @@ pub fn start_session(
         }
         let mut cmd_rx = cmd_rx;
         let mut attempt = 1;
-        while run_session(&params, &mut cmd_rx, Arc::clone(&event_cb), attempt).await
-            == SessionOutcome::RetryTransport
-        {
-            attempt += 1;
-            event_cb(TransportEvent::Status("换线重连…".to_string()));
+        let mut resume: Option<Resume> = None;
+        let log = Arc::new(Mutex::new(SessionLog::default()));
+        loop {
+            let emit = Arc::clone(&event_cb);
+            match run_session(&params, &mut cmd_rx, emit, attempt, resume.as_ref(), &log).await {
+                SessionOutcome::Finished => break,
+                SessionOutcome::RetryTransport => {
+                    attempt += 1;
+                    event_cb(TransportEvent::Status("换线重连…".to_string()));
+                }
+                SessionOutcome::Resume => {
+                    attempt = 1;
+                    let count = Resume::recent(resume.as_ref()) + 1;
+                    resume = Some(Resume { count, until: Instant::now() + RESUME_WINDOW });
+                }
+                SessionOutcome::RetryResume => {
+                    attempt = 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
         }
     });
     RealtimeSessionHandle { cmd_tx, done }
@@ -604,13 +689,16 @@ async fn run_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<SessionControl>,
     emit: Arc<dyn Fn(TransportEvent) + Send + Sync>,
     attempt: u32,
+    resume: Option<&Resume>,
+    log: &Arc<Mutex<SessionLog>>,
 ) -> SessionOutcome {
     let can_retry = attempt < MAX_TRANSPORT_ATTEMPTS;
+    let can_resume_again = || resume.is_some_and(|r| Instant::now() < r.until);
     let ready_seen = Arc::new(AtomicBool::new(false));
     // While a retry is still possible, a dying transport is not the UI's business: it would
     // otherwise stop the whole call. `muted` silences the teardown of an abandoned attempt.
     let muted = Arc::new(AtomicBool::new(false));
-    let emit = gated_emitter(emit, Arc::clone(&muted), Arc::clone(&ready_seen), can_retry);
+    let emit = gated_emitter(emit, Arc::clone(&muted), Arc::clone(&ready_seen), can_retry || resume.is_some());
     let http = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(4))
@@ -758,6 +846,9 @@ async fn run_session(
         }
     }
 
+    if !ice_discovered && can_resume_again() && !check_cancelled(cmd_rx) {
+        return SessionOutcome::RetryResume;
+    }
     if !ice_discovered {
         emit(TransportEvent::Error("所有信令线路均不可达".to_string()));
         emit(TransportEvent::Disconnected {
@@ -805,6 +896,10 @@ async fn run_session(
         SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
         SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
     ]);
+
+    // With TURN servers WebRTC must see the real addresses, so there is no path layer in between.
+    let use_paths = ice_servers.is_empty();
+    setting_engine.set_include_loopback_candidate(use_paths);
 
     let api = APIBuilder::new()
         .with_setting_engine(setting_engine)
@@ -957,6 +1052,7 @@ async fn run_session(
                 let _ = abort_ice.send(AbortSignal::IceRecovered);
             }
             RTCIceConnectionState::Disconnected => {
+                ice_connected_cb.store(false, Ordering::Release);
                 let _ = abort_ice.send(AbortSignal::IceDisconnected);
             }
             RTCIceConnectionState::Failed => {
@@ -1093,6 +1189,7 @@ async fn run_session(
         let start_ref = Arc::clone(&session_start);
         let audio_clear_ref = Arc::clone(&audio_pipeline);
         let ready_flag = Arc::clone(&ready_seen);
+        let log = Arc::clone(log);
         let video_on_ready = Arc::clone(&video_control);
         dc.on_message(Box::new(move |msg: DataChannelMessage| {
             let emit_dc = Arc::clone(&emit_dc);
@@ -1100,6 +1197,7 @@ async fn run_session(
             let start_ref = Arc::clone(&start_ref);
             let audio_clear_ref = Arc::clone(&audio_clear_ref);
             let ready_flag = Arc::clone(&ready_flag);
+            let log = Arc::clone(&log);
             let video_on_ready = Arc::clone(&video_on_ready);
             Box::pin(async move {
                 let Ok(text) = std::str::from_utf8(&msg.data) else {
@@ -1138,6 +1236,9 @@ async fn run_session(
                                     cancelled.push(cid.to_string());
                                 }
                             }
+                        }
+                        if let Ok(mut log) = log.lock() {
+                            updates.iter().filter_map(|u| u.get("command")).for_each(|c| log.command(c));
                         }
                         if !updates.is_empty() || !cancelled.is_empty() {
                             let elapsed_us = start_ref
@@ -1223,6 +1324,7 @@ async fn run_session(
             return SessionOutcome::Finished;
         }
     };
+    let local_sdp = path_mux::without_loopback(&local_sdp);
     logger::info("sdp.offer", &[("summary", &summarize_sdp(&local_sdp))]);
 
     let body = json!({
@@ -1242,8 +1344,9 @@ async fn run_session(
                 }
             },
             "context": format!(
-                "You are HeyDive controlling a Windows desktop ({}x{}). Keep screen text1 callouts concise (short 1-line labels under 16 words) and clear or replace annotations between steps. Respond in Chinese when the user speaks or types Chinese.",
-                cap_w, cap_h
+                "{}{}", format_args!("You are HeyDive controlling a Windows desktop ({}x{}). Keep screen text1 callouts concise (short 1-line labels under 16 words) and clear or replace annotations between steps. Respond in Chinese when the user speaks or types Chinese.",
+                cap_w, cap_h),
+                if resume.is_some() { log.lock().map(|l| l.context()).unwrap_or_default() } else { String::new() }
             )
         },
         "transport": {
@@ -1268,6 +1371,8 @@ async fn run_session(
     let mut heartbeat_sec: u64 = hinted_hb_sec;
     let mut initial_billed_sec: u64 = hinted_hb_sec;
     let mut last_err = String::from("所有信令线路均不可达");
+    let mut media_paths = Value::Null;
+    let mut refused = false;
 
     for cand in &sig_order {
         if check_cancelled(cmd_rx) {
@@ -1318,6 +1423,8 @@ async fn run_session(
                     .and_then(|s| s.parse::<u64>().ok());
 
                 let txt = resp.text().await.unwrap_or_default();
+                // Anything but a gateway hiccup will be refused again.
+                refused = !(200..300).contains(&code) && !is_retryable_status(code);
                 if code == 401 {
                     last_err = "API Key 无效 (401)".to_string();
                     break;
@@ -1385,6 +1492,7 @@ async fn run_session(
 
                 active_base = cand.clone();
                 answer_sdp = sdp.to_string();
+                media_paths = data.pointer("/heyroute/media_paths").cloned().unwrap_or_default();
                 session_id = parsed_sid;
                 heartbeat_sec = data
                     .get("heyroute")
@@ -1411,6 +1519,12 @@ async fn run_session(
         }
     }
 
+    if answer_sdp.is_empty() && !refused && can_resume_again() && !check_cancelled(cmd_rx) {
+        capture_pipeline.stop_async().await;
+        audio_pipeline.stop();
+        let _ = pc.close().await;
+        return SessionOutcome::RetryResume;
+    }
     if answer_sdp.is_empty() {
         emit(TransportEvent::Error(last_err));
         capture_pipeline.stop_async().await;
@@ -1438,6 +1552,27 @@ async fn run_session(
     }
 
     logger::info("sdp.answer", &[("summary", &summarize_sdp(&answer_sdp))]);
+    let paths_lost = Arc::new(AtomicBool::new(false));
+    let mux = use_paths
+        .then(|| path_mux::paths_from(Some(&media_paths), &answer_sdp))
+        .and_then(|paths| {
+            let (lost, abort) = (Arc::clone(&paths_lost), abort_tx.clone());
+            let sid = session_id.clone();
+            PathMux::start(paths, &local_sdp, &answer_sdp, move |event| match event {
+                PathEvent::Path { id, reason, rtt_ms } => logger::info(
+                    "session.path",
+                    &[("session_id", &sid), ("path", &id), ("reason", reason), ("rtt_ms", &format!("{:.0}", rtt_ms))],
+                ),
+                PathEvent::Recovered => lost.store(false, Ordering::Release),
+                PathEvent::Lost => {
+                    lost.store(true, Ordering::Release);
+                    let _ = abort.send(AbortSignal::PathsLost);
+                }
+            })
+        });
+    if let Some(mux) = &mux {
+        answer_sdp = mux.answer.clone();
+    }
     let answer = match RTCSessionDescription::answer(answer_sdp) {
         Ok(a) => a,
         Err(e) => {
@@ -1511,14 +1646,48 @@ async fn run_session(
     } else {
         FINAL_READY_TIMEOUT
     });
-    let ice_timeout = tokio::time::sleep(ICE_CONNECT_TIMEOUT);
+    let ice_timeout = tokio::time::sleep(if mux.is_some() { MULTIPATH_ICE_TIMEOUT } else { ICE_CONNECT_TIMEOUT });
     let mut ice_checked = false;
     let mut retry = false;
+    let mut resuming = false;
+    // Why the transport under a running session has to be recovered or replaced.
+    let mut trouble: Option<&'static str> = None;
+    let mut transport_dead = false;
+    let mut last_seen_clock = SystemTime::now();
+    let mut clock_check = tokio::time::interval(Duration::from_secs(1));
     tokio::pin!(ready_timeout);
     tokio::pin!(ice_timeout);
 
     loop {
         let ready_done = ready_seen.load(Ordering::Acquire);
+        if let Some(reason) = trouble.take() {
+            logger::warn("session.recovering", &[("session_id", &session_id), ("reason", reason)]);
+            emit(TransportEvent::SessionResuming);
+            let media_is_back = || {
+                !transport_dead
+                    && if mux.is_some() {
+                        !paths_lost.load(Ordering::Acquire)
+                    } else {
+                        ice_connected.load(Ordering::Acquire)
+                    }
+            };
+            match wait_for_network(&http, &active_base, &params.api_key, cmd_rx, media_is_back).await {
+                Verdict::MediaIsBack => {
+                    logger::info("session.recovered", &[("session_id", &session_id)]);
+                    disconnect_deadline = None;
+                    last_seen_clock = SystemTime::now();
+                    emit(TransportEvent::Ready);
+                    continue;
+                }
+                Verdict::NeedsNewSession if Resume::recent(resume) < MAX_RESUMES => {
+                    retry = true;
+                    resuming = true;
+                }
+                Verdict::Cancelled => {}
+                _ => emit(TransportEvent::Error("连接断开".to_string())),
+            }
+            break;
+        }
         let deadline_opt = disconnect_deadline;
         tokio::select! {
             ctrl = cmd_rx.recv() => {
@@ -1540,6 +1709,10 @@ async fn run_session(
                             "submission_id": Uuid::new_v4().to_string()
                         })
                         .to_string();
+                        if let Ok(mut log) = log.lock() {
+                            let short: String = text.chars().take(300).collect();
+                            log.remember("user", format!("typed {:?}", short));
+                        }
                         if payload.len() > MAX_DC_MESSAGE_BYTES {
                             logger::warn(
                                 "datachannel.payload_too_large",
@@ -1586,15 +1759,26 @@ async fn run_session(
                 match sig {
                     AbortSignal::Immediate(reason) => {
                         logger::warn("session.transport_abort", &[("session_id", &session_id), ("reason", reason)]);
-                        retry = can_retry && !ready_seen.load(Ordering::Acquire);
+                        if ready_seen.load(Ordering::Acquire) {
+                            transport_dead = true;
+                            trouble = Some(reason);
+                            continue;
+                        }
+                        retry = can_retry;
+                        resuming = !can_retry && can_resume_again();
                         break;
+                    }
+                    AbortSignal::PathsLost => {
+                        // It may have recovered while this signal was waiting its turn.
+                        if ready_seen.load(Ordering::Acquire) && paths_lost.load(Ordering::Acquire) {
+                            trouble = Some("paths_lost");
+                        }
                     }
                     AbortSignal::IceDisconnected => {
                         ice_disc = true;
                         if disconnect_deadline.is_none() {
                             disconnect_deadline = Some(
-                                tokio::time::Instant::now()
-                                    + Duration::from_secs(ICE_DISCONNECT_GRACE_SECS),
+                                tokio::time::Instant::now() + LIVE_DISCONNECT_GRACE,
                             );
                             logger::warn("session.ice_disconnect_grace_started", &[("session_id", &session_id)]);
                             emit(TransportEvent::Notice("网络波动…".to_string()));
@@ -1604,8 +1788,7 @@ async fn run_session(
                         pc_disc = true;
                         if disconnect_deadline.is_none() {
                             disconnect_deadline = Some(
-                                tokio::time::Instant::now()
-                                    + Duration::from_secs(ICE_DISCONNECT_GRACE_SECS),
+                                tokio::time::Instant::now() + LIVE_DISCONNECT_GRACE,
                             );
                             logger::warn("session.pc_disconnect_grace_started", &[("session_id", &session_id)]);
                             emit(TransportEvent::Notice("网络波动…".to_string()));
@@ -1640,8 +1823,20 @@ async fn run_session(
                         ("pc_disconnected", if pc_disc { "true" } else { "false" }),
                     ],
                 );
-                emit(TransportEvent::Error("连接断开".to_string()));
-                break;
+                disconnect_deadline = None;
+                if ready_seen.load(Ordering::Acquire) {
+                    trouble = Some("disconnected");
+                }
+            }
+            _ = clock_check.tick() => {
+                let now = SystemTime::now();
+                let gap = now.duration_since(last_seen_clock).unwrap_or_default();
+                last_seen_clock = now;
+                if gap > SLEEP_GAP {
+                    logger::warn("session.clock_jump", &[("session_id", &session_id), ("gap_sec", &gap.as_secs().to_string())]);
+                    emit(TransportEvent::Error("连接断开".to_string()));
+                    break;
+                }
             }
             _ = &mut ice_timeout, if !ice_checked && !ready_done => {
                 ice_checked = true;
@@ -1654,6 +1849,8 @@ async fn run_session(
                 );
                 if can_retry {
                     retry = true;
+                } else if can_resume_again() {
+                    resuming = true;
                 } else {
                     emit(TransportEvent::Error("语音线路连接超时".to_string()));
                 }
@@ -1673,6 +1870,8 @@ async fn run_session(
                 );
                 if can_retry {
                     retry = true;
+                } else if can_resume_again() {
+                    resuming = true;
                 } else {
                     emit(TransportEvent::Error("语音数据通道握手超时".to_string()));
                 }
@@ -1781,16 +1980,17 @@ async fn run_session(
     if !ready_seen.load(Ordering::Acquire) {
         log_ice_stats(&pc, &session_id).await;
     }
-    if retry {
+    if retry || resuming {
         muted.store(true, Ordering::Release);
     }
+    drop(mux);
     capture_pipeline.stop_async().await;
     audio_pipeline.stop();
     let _ = dc.close().await;
     let _ = pc.close().await;
 
     if !session_id.is_empty() && !skip_hangup {
-        if retry {
+        if retry || resuming {
             // Release the abandoned session in the background: the user is waiting for the next one.
             let (http, base, sid, key) =
                 (http.clone(), active_base.clone(), session_id.clone(), params.api_key.clone());
@@ -1809,8 +2009,12 @@ async fn run_session(
         }
     }
 
-    if retry && !check_cancelled(cmd_rx) {
-        return SessionOutcome::RetryTransport;
+    if (retry || resuming) && !check_cancelled(cmd_rx) {
+        return match (retry, resuming) {
+            (true, true) => SessionOutcome::Resume,
+            (true, false) => SessionOutcome::RetryTransport,
+            _ => SessionOutcome::RetryResume,
+        };
     }
     muted.store(false, Ordering::Release);
 
@@ -1819,6 +2023,47 @@ async fn run_session(
         total_billed_sec,
     });
     SessionOutcome::Finished
+}
+
+enum Verdict {
+    MediaIsBack,
+    NeedsNewSession,
+    GaveUp,
+    Cancelled,
+}
+
+/// The network under a running session is gone. If it comes back soon the session simply goes on. If
+/// the gateway answers but the media does not, only a new session helps: the provider cannot move a
+/// session to a new connection.
+async fn wait_for_network(
+    http: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    cmd_rx: &mut mpsc::UnboundedReceiver<SessionControl>,
+    media_is_back: impl Fn() -> bool,
+) -> Verdict {
+    let until = Instant::now() + RESUME_WINDOW;
+    let started = SystemTime::now();
+    while Instant::now() < until && started.elapsed().unwrap_or_default() < RESUME_WINDOW + SLEEP_GAP {
+        let reachable = http
+            .get(format!("{}/v1/skydive/ice-servers", base))
+            .timeout(Duration::from_millis(2500))
+            .header("Authorization", format!("Bearer {}", api_key))
+            .send()
+            .await
+            .is_ok();
+        tokio::time::sleep(RECOVERY_CHECK).await;
+        if check_cancelled(cmd_rx) {
+            return Verdict::Cancelled;
+        }
+        if media_is_back() {
+            return Verdict::MediaIsBack;
+        }
+        if reachable {
+            return Verdict::NeedsNewSession;
+        }
+    }
+    Verdict::GaveUp
 }
 
 /// Forward events to the UI, holding back what only concerns an attempt that will be retried.
@@ -1832,8 +2077,9 @@ fn gated_emitter(
         if muted.load(Ordering::Acquire) {
             return;
         }
-        let retrying = can_retry && !ready_seen.load(Ordering::Acquire);
-        if retrying && is_transport_failure(&event) {
+        // Once the session runs, `run_session` itself recovers it or ends it with an error.
+        let handled = can_retry || ready_seen.load(Ordering::Acquire);
+        if handled && is_transport_failure(&event) {
             return;
         }
         emit(event);
@@ -1935,10 +2181,27 @@ mod tests {
         emit(TransportEvent::IceStateChanged("connected".into()));
         ready.store(true, Ordering::Release);
         emit(TransportEvent::IceStateChanged("failed".into()));
+        assert_eq!(*seen.lock().unwrap(), 1, "a running session is recovered, not ended by the UI");
+        emit(TransportEvent::Ready);
         assert_eq!(*seen.lock().unwrap(), 2);
         muted.store(true, Ordering::Release);
         emit(TransportEvent::Ready);
         assert_eq!(*seen.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_session_log_keeps_what_the_user_asked_for() {
+        let mut log = SessionLog::default();
+        assert!(!log.context().contains("Most recent events"));
+        log.remember("user", "typed \"打开设置\"".into());
+        for _ in 0..40 {
+            log.command(&json!({ "type": "computer.box" }));
+        }
+        log.command(&json!({ "type": "computer.text", "text": "hunter2" }));
+        let context = log.context();
+        assert!(context.contains("打开设置") && context.contains("assistant did box"));
+        assert!(context.contains("typed 7 characters") && !context.contains("hunter2"));
+        assert_eq!(log.0.len(), 13);
     }
 
     #[test]

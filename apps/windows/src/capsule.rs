@@ -1652,9 +1652,18 @@ mod win32_capsule {
                         self.emergency_stop(&format!("heartbeat_{}", status_code));
                     }
                 }
+                TransportEvent::SessionResuming => {
+                    logger::warn("session.resuming", &[("session_id", &self.active_session_id)]);
+                    // Nobody can see or stop what is still queued, so none of it may run after the gap.
+                    self.stop_commands();
+                    self.overlay.clear_immediately();
+                    self.show_toast("正在恢复…", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 40_000);
+                }
                 TransportEvent::Ready => {
                     logger::info("session.ready", &[("session_id", &self.active_session_id)]);
-                    if !self.is_connected {
+                    if self.is_connected {
+                        self.show_toast("已恢复", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 1600);
+                    } else {
                         self.is_connecting = false;
                         self.is_connected = true;
                         self.session_start = Some(Instant::now());
@@ -1710,6 +1719,8 @@ mod win32_capsule {
                         "会话已断开"
                     } else if msg.contains("分组") {
                         "分组不支持"
+                    } else if msg.contains("连接断开") {
+                        "连接断开"
                     } else if msg.contains("超时") {
                         "握手超时"
                     } else if msg.contains("心跳") {

@@ -75,6 +75,8 @@ runAllTests()
 runSequencerTests(expect)
 runUpdaterTests(expect)
 runVoiceTimelineTests(expect)
+runPathSelectorTests(expect)
+runStunTests(expect)
 if failed > 0 {
     fputs("HeyDiveSelfTest FAILED: \(failed) failed, \(passed) passed\n", stderr)
     exit(1)

@@ -7,6 +7,10 @@ public enum RealtimeTransportEvent {
     case iceStateChanged(String)
     /// The engine gave up on a path before the session was ready and is reconnecting on its own.
     case transportRetry(attempt: Int, reason: String)
+    /// A session that was running lost every path. The engine is starting a new one that continues it.
+    case sessionResuming(attempt: Int, reason: String)
+    /// The media moved to another network path; the session goes on.
+    case pathChanged(id: String, reason: String, rttMs: Double)
     case dataChannelOpen
     case micStatus(available: Bool, reason: String)
     case notice(String)
@@ -64,16 +68,19 @@ final class EnginePageServer {
     }
 }
 
-public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUIDelegate {
+public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKUIDelegate {
     public private(set) var webView: WKWebView!
     public private(set) var isEngineReady = false
     public var onEvent: ((RealtimeTransportEvent) -> Void)?
     private var pageServer: EnginePageServer!
+    private var paths: (id: Int, mux: MediaPathMux)?
+    private var pathsSeq = 0
 
     public init(capturer: NativeScreenCapturer) {
         super.init()
         let cfg = WKWebViewConfiguration()
         cfg.userContentController.add(self, name: "heydive")
+        cfg.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "heydivePaths")
         cfg.mediaTypesRequiringUserActionForPlayback = []
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 2, height: 2), configuration: cfg)
         webView.uiDelegate = self
@@ -179,6 +186,49 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         decisionHandler(.grant)
     }
 
+    /// The page asks for its answer to be carried over several paths. The reply is the answer to give
+    /// WebRTC, or null when there is only one path and nothing to choose from.
+    public func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping (Any?, String?) -> Void
+    ) {
+        let body = message.body as? [String: Any]
+        guard let answer = body?["answer"] as? String, let offer = body?["offer"] as? String,
+              let serverUfrag = PathSDP.attribute("ice-ufrag", in: answer),
+              let serverPwd = PathSDP.attribute("ice-pwd", in: answer),
+              let clientUfrag = PathSDP.attribute("ice-ufrag", in: offer) else {
+            replyHandler(nil, nil)
+            return
+        }
+        var list = ((body?["paths"] as? [[String: Any]]) ?? []).compactMap(MediaPathMux.Path.init)
+        if list.isEmpty {
+            list = PathSDP.hosts(in: answer).enumerated().map { MediaPathMux.Path(id: "udp\($0.offset + 1)", udp: $0.element) }
+        }
+        pathsSeq += 1
+        let id = pathsSeq
+        guard list.count > 1 || list.first?.wss != nil,
+              let mux = MediaPathMux(paths: list, credentials: .init(serverUfrag: serverUfrag, clientUfrag: clientUfrag, serverPwd: serverPwd), onEvent: { [weak self] event in
+                  DispatchQueue.main.async { self?.handlePath(event, id: id) }
+              }),
+              let port = mux.start() else {
+            replyHandler(nil, nil)
+            return
+        }
+        paths?.mux.stop()
+        paths = (id, mux)
+        replyHandler(["id": id, "sdp": PathSDP.pointing(answer, to: port)] as [String: Any], nil)
+    }
+
+    private func handlePath(_ event: MediaPathMux.Event, id: Int) {
+        guard paths?.id == id else { return }
+        switch event {
+        case let .path(path, reason, rttMs): onEvent?(.pathChanged(id: path, reason: reason, rttMs: rttMs))
+        case .lost: webView.evaluateJavaScript("window.heydivePathsLost(\(id), true)", completionHandler: nil)
+        case .recovered: webView.evaluateJavaScript("window.heydivePathsLost(\(id), false)", completionHandler: nil)
+        }
+    }
+
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let kind = body["kind"] as? String else { return }
@@ -189,6 +239,13 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             onEvent?(.iceStateChanged((body["state"] as? String) ?? ""))
         case "transport_retry":
             onEvent?(.transportRetry(attempt: (body["attempt"] as? Int) ?? 0, reason: (body["reason"] as? String) ?? ""))
+        case "session_resuming":
+            onEvent?(.sessionResuming(attempt: (body["attempt"] as? Int) ?? 0, reason: (body["reason"] as? String) ?? ""))
+        case "paths_close":
+            if let id = body["id"] as? Int, id == paths?.id {
+                paths?.mux.stop()
+                paths = nil
+            }
         case "dc_open":
             onEvent?(.dataChannelOpen)
         case "mic_status":
@@ -656,6 +713,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
     }
 
     function cleanupLocalMedia(localPc, localDc, localCanvasStream, localMicStream) {
+      if (localPc && localPc.heydivePathsId) post("paths_close", { id: localPc.heydivePathsId });
       try { localDc && localDc.close(); } catch {}
       try { localPc && localPc.close(); } catch {}
       if (localCanvasStream) localCanvasStream.getTracks().forEach(t => t.stop());
@@ -1376,6 +1434,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
 
     window.heydiveDisconnect = async function(baseUrl, apiKey, skipHangup = false) {
       const disconnectSeq = ++connectSeq;
+      resumeSession = null;
       stopFrameFeed();
       stopMetrics();
       if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
@@ -1457,6 +1516,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }));
         return;
       }
+      remember("user", "typed " + JSON.stringify(s.slice(0, 300)));
       safeDcSend("text", {
         event_id: evtId(),
         type: "input.text.append",
@@ -1475,12 +1535,49 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       });
     };
 
+    // --- What happened so far, so that a session rebuilt after a network loss can carry on.
+    let sessionLog = [];
+    function remember(who, line) {
+      sessionLog.push({ who, line });
+      // Capped separately: a burst of drawing commands must not push out what the user asked for.
+      const mine = sessionLog.filter(e => e.who === who);
+      if (mine.length > (who === "user" ? 8 : 12)) sessionLog.splice(sessionLog.indexOf(mine[0]), 1);
+    }
+    function describeCommand(cmd) {
+      const kind = String((cmd && cmd.type) || "").replace(/^computer\\./, "");
+      if (kind === "text") return "typed " + String(cmd.text || "").length + " characters";
+      const text = String((cmd && (cmd.text || cmd.keys)) || "").slice(0, 80);
+      return text ? kind + " " + JSON.stringify(text) : kind;
+    }
+    function resumeContext() {
+      if (!sessionLog.length) return " The connection dropped and this session continues the previous one. Look at the current screen before acting.";
+      return " The connection dropped and this session continues the previous one. Most recent events, oldest first: "
+        + sessionLog.map(e => e.who + " " + e.line).join("; ")
+        + ". Look at the current screen before acting, do not repeat actions that already took effect, and carry on from there.";
+    }
+
+    const RESUME_WINDOW_MS = 30000;
+    const RESUME_RETRY_MS = 1000;
+    // How long a path may take to answer once the network is back.
+    const RECOVERY_CHECK_MS = 700;
+    // A live session that keeps losing its network this often within RESUME_MEMORY_MS will not stay up.
+    const MAX_RESUMES = 5;
+    const RESUME_MEMORY_MS = 600000;
+    let resumeSession = null;
+    window.heydivePathsLost = function(id, lost) {
+      if (!pc || pc.heydivePathsId !== id) return;
+      pc.heydivePathsLost = lost;
+      if (lost && resumeSession) resumeSession("paths_lost");
+    };
+
     // Some paths to the relay are dead for one particular pair of ports. A new attempt gets new
     // ports, and a session that never became ready is not billed, so reconnecting is free.
     const MAX_TRANSPORT_ATTEMPTS = 4;
     const ICE_CONNECT_TIMEOUT_MS = 3000;
     const READY_TIMEOUT_MS = 6000;
     const FINAL_READY_TIMEOUT_MS = 10000;
+    // WebRTC itself reports "disconnected" about 5 s after the last answer.
+    const ICE_LOST_MS = 2500;
 
     window.heydiveConnect = async function(cfg) {
       try { window.heydiveStopVoicePreview && window.heydiveStopVoicePreview(); } catch {}
@@ -1489,17 +1586,15 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       let acquiredSid = "", chosenBase = "";
       let ready = false;
       const attempt = (cfg && cfg.attempt) || 1;
+      const resume = (cfg && cfg.resume) || null;
+      let iceLostTimer = null;
+      resumeSession = null;
       hbFailCount = 0;
+      if (attempt === 1 && !resume) sessionLog = [];
 
-      const giveUpOnTransport = (reason) => {
-        if (ready || isStale(mySeq)) return;
-        if (attempt >= MAX_TRANSPORT_ATTEMPTS) {
-          post("error", { message: "连接超时" });
-          window.heydiveDisconnect(chosenBase, cfg.apiKey, false);
-          return;
-        }
+      const releaseAttempt = () => {
         ++connectSeq;
-        post("transport_retry", { attempt: attempt + 1, reason });
+        clearTimeout(iceLostTimer);
         stopFrameFeed();
         stopMetrics();
         if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
@@ -1510,6 +1605,63 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         seen.clear();
         cleanupLocalMedia(localPc, localDc, localCanvasStream, localMicStream);
         hangupSession(chosenBase, acquiredSid, cfg.apiKey);
+      };
+
+      // The network under a running session is gone. If it comes back soon the session simply goes on.
+      // If the gateway answers but the media does not, start another session that knows what
+      // happened: the provider cannot move a session to a new connection.
+      let recovering = false;
+      const mediaIsBack = () => localPc.heydivePathsId
+        ? localPc.heydivePathsLost === false
+        : ["connected", "completed"].includes(localPc.iceConnectionState);
+      const resumeLive = async (reason) => {
+        if (!ready || recovering || isStale(mySeq)) return;
+        recovering = true;
+        const count = (resume && performance.now() - resume.until < RESUME_MEMORY_MS ? resume.count : 0) + 1;
+        const until = performance.now() + RESUME_WINDOW_MS;
+        post("session_resuming", { attempt: count, reason });
+        while (performance.now() < until) {
+          let reachable = true;
+          try {
+            await fetchWithTimeout(chosenBase + "/v1/skydive/ice-servers", { headers: { "Authorization": "Bearer " + cfg.apiKey } }, 2500);
+          } catch { reachable = false; }
+          await new Promise(r => setTimeout(r, RECOVERY_CHECK_MS));
+          if (isStale(mySeq)) return;
+          if (mediaIsBack()) {
+            recovering = false;
+            post("ready");
+            return;
+          }
+          if (reachable) break;
+        }
+        if (count > MAX_RESUMES) {
+          post("error", { message: "连接断开" });
+          window.heydiveDisconnect(chosenBase, cfg.apiKey, false);
+          return;
+        }
+        releaseAttempt();
+        window.heydiveConnect(Object.assign({}, cfg, { attempt: 1, muted: micMuted, resume: { count, until: until + RESUME_WINDOW_MS } }));
+      };
+      const retryResume = () => {
+        if (!resume || ready || performance.now() >= resume.until) return false;
+        releaseAttempt();
+        const seq = connectSeq;
+        setTimeout(() => {
+          if (!isStale(seq)) window.heydiveConnect(Object.assign({}, cfg, { attempt: 1, muted: micMuted }));
+        }, RESUME_RETRY_MS);
+        return true;
+      };
+
+      const giveUpOnTransport = (reason) => {
+        if (ready || isStale(mySeq)) return;
+        if (attempt >= MAX_TRANSPORT_ATTEMPTS) {
+          if (retryResume()) return;
+          post("error", { message: "连接超时" });
+          window.heydiveDisconnect(chosenBase, cfg.apiKey, false);
+          return;
+        }
+        post("transport_retry", { attempt: attempt + 1, reason });
+        releaseAttempt();
         window.heydiveConnect(Object.assign({}, cfg, { attempt: attempt + 1, muted: micMuted }));
       };
 
@@ -1654,6 +1806,10 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           if (!ready && (state === "failed" || state === "closed")) { giveUpOnTransport("ice_" + state); return; }
           // Before the session is ready the timers below decide; the UI must not end the call.
           if (!ready && state === "disconnected") return;
+          clearTimeout(iceLostTimer);
+          if (state === "failed" || state === "closed") { resumeLive("ice_" + state); return; }
+          if (recovering && state === "disconnected") return;
+          if (state === "disconnected") iceLostTimer = setTimeout(() => resumeLive("ice_disconnected"), ICE_LOST_MS);
           post("ice", { state });
         };
 
@@ -1695,6 +1851,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           try { ev = JSON.parse(e.data); } catch { return; }
           if (ev.type === "session.created") {
             ready = true;
+            resumeSession = resumeLive;
             post("ready");
           } else if (ev.type === "computer.commands") {
             const all = (ev.updates || []).filter(u => u && u.command_id);
@@ -1702,7 +1859,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             const cancelled = all.filter(u => u.op === "cancelled").map(u => u.command_id);
             const updates = all.filter(u => u.op === "ready" && !seen.has(u.command_id));
             if (!updates.length && !cancelled.length) return;
-            updates.forEach(u => seen.add(u.command_id));
+            updates.forEach(u => { seen.add(u.command_id); remember("assistant", "did " + describeCommand(u.command)); });
             cancelled.forEach(id => seen.add(id));
             post("commands", {
               updates,
@@ -1740,7 +1897,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
               reasoning_effort: cfg.effort || "low",
               timing: { sleep_mode: "relative", client_monotonic: true, client_action_freshness: true }
             },
-            context: `You are HeyDive controlling a macOS desktop (${canvas.width}x${canvas.height}). Keep screen text1 callouts concise (short 1-line labels under 16 words) and clear or replace annotations between steps. Respond in Chinese when the user speaks or types Chinese.`
+            context: `You are HeyDive controlling a macOS desktop (${canvas.width}x${canvas.height}). Keep screen text1 callouts concise (short 1-line labels under 16 words) and clear or replace annotations between steps. Respond in Chinese when the user speaks or types Chinese.${resume ? resumeContext() : ""}`
           },
           transport: { type: "webrtc", dcid: 0, sdp: localPc.localDescription.sdp }
         });
@@ -1827,7 +1984,18 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         const initBilledSec = (data.heyroute && data.heyroute.initial_billed_sec) || hbSec;
 
         if (await abortIfStale()) return;
-        await localPc.setRemoteDescription({ type: "answer", sdp: withStartBitrate(ans) });
+        let answerSdp = ans;
+        // With TURN servers WebRTC must see the real addresses.
+        if (!iceServers.length) {
+          try {
+            const local = await window.webkit.messageHandlers.heydivePaths.postMessage({
+              answer: ans, offer: localPc.localDescription.sdp, paths: (data.heyroute && data.heyroute.media_paths) || []
+            });
+            if (local) { localPc.heydivePathsId = local.id; answerSdp = local.sdp; }
+          } catch {}
+          if (await abortIfStale()) return;
+        }
+        await localPc.setRemoteDescription({ type: "answer", sdp: withStartBitrate(answerSdp) });
         if (await abortIfStale()) return;
         setTimeout(() => {
           if (!["connected", "completed"].includes(localPc.iceConnectionState)) giveUpOnTransport("ice_timeout");
@@ -1896,6 +2064,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         }
       } catch (e) {
         if (await abortIfStale()) return;
+        if (!(e && e.fatal) && retryResume()) return;
         post("error", { message: (e && e.message) || String(e) });
         window.heydiveDisconnect(chosenBase, cfg.apiKey, false);
       }
