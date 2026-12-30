@@ -12,6 +12,7 @@ import WebKit
 //
 //   swift run -c release HeyDiveLatencyBench          # screen frames and commands (~45 s)
 //   swift run -c release HeyDiveLatencyBench voice    # speech and captions (~35 s, silent)
+//   swift run -c release HeyDiveLatencyBench reconnect  # the first two paths are dead (~10 s)
 //
 // Timings use the wall clock of one machine (1 ms resolution) and include local H.264
 // encode/decode plus up to one display refresh on the receiving side.
@@ -214,6 +215,10 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     private var motion: Set<Int> = []
     private var commandMs: [Double] = []
     private var started = false
+    private let deadPaths = CommandLine.arguments.contains("reconnect") ? 2 : 0
+    private var offers = 0
+    private var retries = 0
+    private var connectAt = 0.0
 
     func applicationDidFinishLaunching(_ note: Notification) {
         window = NSWindow(contentRect: NSRect(x: 8, y: 8, width: 40, height: 40), styleMask: .borderless, backing: .buffered, defer: false)
@@ -234,13 +239,18 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         gateway.onOffer = { [weak self] offer, reply in
             DispatchQueue.main.async {
                 self?.upstream.callAsyncJavaScript("return await window.benchAnswer(offer)", arguments: ["offer": offer], in: nil, in: .page) { r in
-                    if case let .success(v) = r, let sdp = v as? String { reply(sdp) } else { fail("upstream answer failed: \(r)") }
+                    guard let self = self, case let .success(v) = r, let sdp = v as? String else { fail("upstream answer failed: \(r)") }
+                    self.offers += 1
+                    // A peer that is gone answers nothing: the same as a relay path that drops every packet.
+                    if self.offers <= self.deadPaths { self.upstream.evaluateJavaScript("pc.close()", completionHandler: nil) }
+                    reply(sdp)
                 }
             }
         }
         push()
         gateway.start { [weak self] port in
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self?.connectAt = nowMs()
                 self?.bridge.connect(baseUrl: "http://127.0.0.1:\(port)", apiKey: "bench", enableMic: false, muted: true, width: frameWidth, height: frameHeight)
             }
         }
@@ -264,11 +274,25 @@ private final class Bench: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         case .ready:
             guard !started else { return }
             started = true
+            if deadPaths > 0 {
+                guard retries == deadPaths, offers == deadPaths + 1 else { fail("retries=\(retries) offers=\(offers)") }
+                let id = push()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    guard self.arrivals.contains(where: { $0.id == id }) else { fail("screen does not reach the peer after reconnecting") }
+                    print(String(format: "reconnect.ready dead_paths=%d total=%.0fms", self.deadPaths, self.changedAt[id]! - self.connectAt))
+                    exit(0)
+                }
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { self.runSparse(remaining: 45) }
         case let .commands(updates, _, _, _, _):
             for u in updates {
                 if let sent = ((u["command"] as? [String: Any])?["sent_ms"] as? NSNumber)?.doubleValue { commandMs.append(nowMs() - sent) }
             }
+        case .transportRetry: retries += 1
+        case let .iceStateChanged(state) where !started && ["failed", "closed", "disconnected"].contains(state):
+            fail("a path that will be retried reported \(state) to the UI")
+        case .disconnected: fail("disconnected before the bench finished")
         case let .error(m): fail("engine error: \(m)")
         default: break
         }

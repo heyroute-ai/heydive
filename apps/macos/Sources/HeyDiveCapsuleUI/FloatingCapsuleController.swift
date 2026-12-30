@@ -1407,6 +1407,13 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                     showTemporaryStatus("连接断开", duration: 2.2)
                 }
             }
+        case let .transportRetry(attempt, reason):
+            HeyDiveLogger.warn("session.transport_retry", fields: ["session_id": activeSessionId, "attempt": attempt, "reason": reason])
+            readyWatchdogItem?.cancel()
+            readyWatchdogItem = nil
+            if isConnecting && !isConnected {
+                islandVM.statusToast = "换线重连"
+            }
         case .dataChannelOpen:
             HeyDiveLogger.info("session.dc_open", fields: ["session_id": activeSessionId])
             if isConnecting && !isConnected {

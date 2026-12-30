@@ -40,9 +40,13 @@ const ICE_DISCONNECT_GRACE_SECS: u64 = 6;
 const HEARTBEAT_CONSECUTIVE_FAIL_LIMIT: u32 = 3;
 /// Some UDP flows to the relay are black-holed. A new attempt uses new local and relay ports, and
 /// a session that never became ready is not billed, so reconnecting is free for the user.
-const MAX_TRANSPORT_ATTEMPTS: u32 = 3;
-const RETRY_READY_TIMEOUT_SECS: u64 = 10;
-const FINAL_READY_TIMEOUT_SECS: u64 = 25;
+const MAX_TRANSPORT_ATTEMPTS: u32 = 4;
+/// webrtc-ice sends 8 checks per candidate pair, 200 ms apart, and then stays silent for good, so
+/// waiting much longer than that for the first answer cannot succeed. Reconnecting sends new ones.
+const ICE_CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Once ICE is up the session is normally ready within 4 seconds.
+const RETRY_READY_TIMEOUT: Duration = Duration::from_secs(6);
+const FINAL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionBootstrapRequest {
@@ -929,8 +933,10 @@ async fn run_session(
 
     let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<AbortSignal>();
     let dc_open_seen = Arc::new(AtomicBool::new(false));
+    let ice_connected = Arc::new(AtomicBool::new(false));
 
     // Track ICE state changes
+    let ice_connected_cb = Arc::clone(&ice_connected);
     let emit_ice = Arc::clone(&emit);
     let abort_ice = abort_tx.clone();
     pc.on_ice_connection_state_change(Box::new(move |state: RTCIceConnectionState| {
@@ -947,6 +953,7 @@ async fn run_session(
         emit_ice(TransportEvent::IceStateChanged(label.to_string()));
         match state {
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                ice_connected_cb.store(true, Ordering::Release);
                 let _ = abort_ice.send(AbortSignal::IceRecovered);
             }
             RTCIceConnectionState::Disconnected => {
@@ -1499,13 +1506,16 @@ async fn run_session(
     let mut hb_interval =
         tokio::time::interval(Duration::from_millis(heartbeat_sec * 1000 + 250));
     hb_interval.tick().await; // consume immediate first tick
-    let ready_timeout = tokio::time::sleep(Duration::from_secs(if can_retry {
-        RETRY_READY_TIMEOUT_SECS
+    let ready_timeout = tokio::time::sleep(if can_retry {
+        RETRY_READY_TIMEOUT
     } else {
-        FINAL_READY_TIMEOUT_SECS
-    }));
+        FINAL_READY_TIMEOUT
+    });
+    let ice_timeout = tokio::time::sleep(ICE_CONNECT_TIMEOUT);
+    let mut ice_checked = false;
     let mut retry = false;
     tokio::pin!(ready_timeout);
+    tokio::pin!(ice_timeout);
 
     loop {
         let ready_done = ready_seen.load(Ordering::Acquire);
@@ -1631,6 +1641,22 @@ async fn run_session(
                     ],
                 );
                 emit(TransportEvent::Error("连接断开".to_string()));
+                break;
+            }
+            _ = &mut ice_timeout, if !ice_checked && !ready_done => {
+                ice_checked = true;
+                if ice_connected.load(Ordering::Acquire) {
+                    continue;
+                }
+                logger::warn(
+                    "session.ice_timeout",
+                    &[("session_id", &session_id), ("attempt", &attempt.to_string())],
+                );
+                if can_retry {
+                    retry = true;
+                } else {
+                    emit(TransportEvent::Error("语音线路连接超时".to_string()));
+                }
                 break;
             }
             _ = &mut ready_timeout, if !ready_done => {
@@ -1764,14 +1790,23 @@ async fn run_session(
     let _ = pc.close().await;
 
     if !session_id.is_empty() && !skip_hangup {
-        total_billed_sec = send_hangup(
-            &http,
-            &active_base,
-            &session_id,
-            &params.api_key,
-            total_billed_sec,
-        )
-        .await;
+        if retry {
+            // Release the abandoned session in the background: the user is waiting for the next one.
+            let (http, base, sid, key) =
+                (http.clone(), active_base.clone(), session_id.clone(), params.api_key.clone());
+            tokio::spawn(async move {
+                send_hangup(&http, &base, &sid, &key, 0).await;
+            });
+        } else {
+            total_billed_sec = send_hangup(
+                &http,
+                &active_base,
+                &session_id,
+                &params.api_key,
+                total_billed_sec,
+            )
+            .await;
+        }
     }
 
     if retry && !check_cancelled(cmd_rx) {

@@ -5,6 +5,8 @@ import WebKit
 public enum RealtimeTransportEvent {
     case status(String)
     case iceStateChanged(String)
+    /// The engine gave up on a path before the session was ready and is reconnecting on its own.
+    case transportRetry(attempt: Int, reason: String)
     case dataChannelOpen
     case micStatus(available: Bool, reason: String)
     case notice(String)
@@ -185,6 +187,8 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
             onEvent?(.status((body["text"] as? String) ?? ""))
         case "ice":
             onEvent?(.iceStateChanged((body["state"] as? String) ?? ""))
+        case "transport_retry":
+            onEvent?(.transportRetry(attempt: (body["attempt"] as? Int) ?? 0, reason: (body["reason"] as? String) ?? ""))
         case "dc_open":
             onEvent?(.dataChannelOpen)
         case "mic_status":
@@ -1471,12 +1475,43 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
       });
     };
 
+    // Some paths to the relay are dead for one particular pair of ports. A new attempt gets new
+    // ports, and a session that never became ready is not billed, so reconnecting is free.
+    const MAX_TRANSPORT_ATTEMPTS = 4;
+    const ICE_CONNECT_TIMEOUT_MS = 3000;
+    const READY_TIMEOUT_MS = 6000;
+    const FINAL_READY_TIMEOUT_MS = 10000;
+
     window.heydiveConnect = async function(cfg) {
       try { window.heydiveStopVoicePreview && window.heydiveStopVoicePreview(); } catch {}
       const mySeq = ++connectSeq;
       let localPc = null, localDc = null, localCanvasStream = null, localMicStream = null;
       let acquiredSid = "", chosenBase = "";
+      let ready = false;
+      const attempt = (cfg && cfg.attempt) || 1;
       hbFailCount = 0;
+
+      const giveUpOnTransport = (reason) => {
+        if (ready || isStale(mySeq)) return;
+        if (attempt >= MAX_TRANSPORT_ATTEMPTS) {
+          post("error", { message: "连接超时" });
+          window.heydiveDisconnect(chosenBase, cfg.apiKey, false);
+          return;
+        }
+        ++connectSeq;
+        post("transport_retry", { attempt: attempt + 1, reason });
+        stopFrameFeed();
+        stopMetrics();
+        if (hbTimer) { clearInterval(hbTimer); hbTimer = null; }
+        pc = dc = canvasStream = micStream = null;
+        activeSessionId = "";
+        activeBaseUrl = "";
+        lastTotalBilledSec = 0;
+        seen.clear();
+        cleanupLocalMedia(localPc, localDc, localCanvasStream, localMicStream);
+        hangupSession(chosenBase, acquiredSid, cfg.apiKey);
+        window.heydiveConnect(Object.assign({}, cfg, { attempt: attempt + 1, muted: micMuted }));
+      };
 
       const abortIfStale = async () => {
         if (!isStale(mySeq)) return false;
@@ -1615,7 +1650,11 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         };
         localPc.oniceconnectionstatechange = () => {
           if (isStale(mySeq)) return;
-          post("ice", { state: localPc.iceConnectionState });
+          const state = localPc.iceConnectionState;
+          if (!ready && (state === "failed" || state === "closed")) { giveUpOnTransport("ice_" + state); return; }
+          // Before the session is ready the timers below decide; the UI must not end the call.
+          if (!ready && state === "disconnected") return;
+          post("ice", { state });
         };
 
         if (localMicStream && localMicStream.getAudioTracks().length) {
@@ -1655,6 +1694,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
           let ev;
           try { ev = JSON.parse(e.data); } catch { return; }
           if (ev.type === "session.created") {
+            ready = true;
             post("ready");
           } else if (ev.type === "computer.commands") {
             const all = (ev.updates || []).filter(u => u && u.command_id);
@@ -1789,6 +1829,11 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKUID
         if (await abortIfStale()) return;
         await localPc.setRemoteDescription({ type: "answer", sdp: withStartBitrate(ans) });
         if (await abortIfStale()) return;
+        setTimeout(() => {
+          if (!["connected", "completed"].includes(localPc.iceConnectionState)) giveUpOnTransport("ice_timeout");
+        }, ICE_CONNECT_TIMEOUT_MS);
+        setTimeout(() => giveUpOnTransport("ready_timeout"),
+          attempt < MAX_TRANSPORT_ATTEMPTS ? READY_TIMEOUT_MS : FINAL_READY_TIMEOUT_MS);
 
         activeSessionId = acquiredSid;
         lastTotalBilledSec = initBilledSec;
