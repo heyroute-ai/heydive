@@ -1540,7 +1540,8 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             Task { await capturer.stopCapture() }
             resetSessionUIState()
             showTemporaryStatus(short, duration: 2.6)
-            if msg.contains("401") {
+            // With the brackets: a request id in another error may contain the same digits.
+            if msg.contains("(401)") {
                 // The key was deleted on the site, or never worked.
                 wizardWindow.present(connectAfterFinish: true, forceEditCredentials: true)
             }

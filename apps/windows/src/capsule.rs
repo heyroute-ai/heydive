@@ -1048,7 +1048,7 @@ mod win32_capsule {
             self.login.connect_after = connect_after;
             if self.login.waiting.as_ref().is_some_and(|(url, _)| !open_in_browser(url)) {
                 logger::error("login.browser_failed", &[]);
-                self.show_toast("浏览器没打开，请手动填写 Key", red, 4000);
+                self.show_toast("请手动填写 Key", red, 4000);
                 return;
             }
             logger::info("login.browser_opened", &[]);

@@ -24,16 +24,16 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// The capsule has room for a few words only; the full text goes to the log.
+/// The capsule has room for ten characters; the full text goes to the log.
 pub fn short_reason(message: &str) -> &'static str {
     if message.contains("上限") {
-        "Key 数量已满，请先删除旧的"
+        "Key 数量已满"
     } else if message.contains("分组") {
-        "账户暂不可用，请联系客服"
+        "请联系客服开通"
     } else if message.contains("过期") {
-        "登录已过期，请重试"
+        "登录已过期"
     } else if message.contains("网络") {
-        "网络连接失败，请重试"
+        "网络连接失败"
     } else {
         "登录失败，请重试"
     }
@@ -194,14 +194,14 @@ mod tests {
     fn a_failure_says_what_to_do() {
         assert_eq!(
             short_reason("API Key 数量已达上限（100 个），请先删除不再使用的 Key。"),
-            "Key 数量已满，请先删除旧的"
+            "Key 数量已满"
         );
         assert_eq!(
             short_reason("你的账户暂时没有可用于 HeyDive 的分组，请联系客服。"),
-            "账户暂不可用，请联系客服"
+            "请联系客服开通"
         );
-        assert_eq!(short_reason("本次登录已过期或已使用，请回到 HeyDive 重新点击登录。"), "登录已过期，请重试");
-        assert_eq!(short_reason("网络连接失败，请检查网络后重试。"), "网络连接失败，请重试");
+        assert_eq!(short_reason("本次登录已过期或已使用，请回到 HeyDive 重新点击登录。"), "登录已过期");
+        assert_eq!(short_reason("网络连接失败，请检查网络后重试。"), "网络连接失败");
         assert_eq!(short_reason(""), "登录失败，请重试");
     }
 

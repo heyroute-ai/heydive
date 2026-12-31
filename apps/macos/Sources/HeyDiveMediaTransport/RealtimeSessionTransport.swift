@@ -1102,6 +1102,7 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKScr
               }
             })
           }, 8000);
+          if (resp.status === 401) { const e = new Error("API Key 无效 (401)"); e.fatal = true; throw e; }
           if (!resp.ok) {
             try { localPc.close(); } catch {}
             continue;
@@ -1202,10 +1203,11 @@ public final class RealtimeWebRTCBridge: NSObject, WKScriptMessageHandler, WKScr
           post("dc_open");
           post("ready");
           return true;
-        } catch {
+        } catch (err) {
           try { sbWs && sbWs.close(); } catch {}
           if (callId) hangupVoiceCall(cand, callId, cfg.apiKey);
           try { localPc && localPc.close(); } catch {}
+          if (err && err.fatal) throw err;
         }
       }
       return false;
