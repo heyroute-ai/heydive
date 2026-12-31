@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
 /// The site whose account signs in.
 pub const DEFAULT_SITE: &str = "https://heyroute.cn";

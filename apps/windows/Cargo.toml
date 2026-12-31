@@ -1,6 +1,6 @@
 [package]
 name = "heydive-windows"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "HeyDive native Windows desktop co-pilot (Win32 Direct2D click-through canvas, DXGI Desktop Duplication, WASAPI Opus/H.264 WebRTC, SendInput courtesy engine)"
