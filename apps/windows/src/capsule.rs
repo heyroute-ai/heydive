@@ -1046,8 +1046,10 @@ mod win32_capsule {
                 }
             }
             self.login.connect_after = connect_after;
-            if let Some((url, _)) = &self.login.waiting {
-                open_in_browser(url);
+            if self.login.waiting.as_ref().is_some_and(|(url, _)| !open_in_browser(url)) {
+                logger::error("login.browser_failed", &[]);
+                self.show_toast("浏览器没打开，请手动填写 Key", red, 4000);
+                return;
             }
             logger::info("login.browser_opened", &[]);
             self.show_toast("请在浏览器里确认", blue, 6000);
@@ -1087,7 +1089,7 @@ mod win32_capsule {
                 }
                 login::Outcome::Failed(message) => {
                     logger::error("login.failed", &[("message", &message)]);
-                    self.show_toast("登录失败，请重试", red, 3000);
+                    self.show_toast(login::short_reason(&message), red, 4000);
                 }
             }
         }
@@ -1969,10 +1971,11 @@ mod win32_capsule {
     }
 
     /// Not `cmd /C start`: it would cut the address at the first `&`.
-    fn open_in_browser(url: &str) {
+    fn open_in_browser(url: &str) -> bool {
         let url = to_wide(url);
+        // Values up to 32 are error codes.
         unsafe {
-            let _ = ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
         }
     }
 

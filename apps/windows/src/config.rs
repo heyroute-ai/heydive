@@ -85,7 +85,9 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeyDiveConfig {
+    #[serde(default = "default_endpoint")]
     pub endpoint: String,
+    #[serde(default)]
     pub provider: String,
     #[serde(default)]
     pub mode: SessionMode,
@@ -311,10 +313,15 @@ pub fn load_config() -> HeyDiveConfig {
     cfg
 }
 
+fn default_endpoint() -> String {
+    DEFAULT_ENDPOINT.to_string()
+}
+
 fn load_disk_config() -> HeyDiveConfig {
     let primary = config_dir().join("config.json");
     if let Ok(raw) = fs::read_to_string(&primary) {
-        if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(&raw) {
+        // Notepad may have saved it with a byte order mark.
+        if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(raw.trim_start_matches('\u{feff}')) {
             cfg.endpoint = normalize_endpoint(&cfg.endpoint);
             let site = cfg.site.trim().trim_end_matches('/');
             cfg.site = if site.starts_with("https://") || site.starts_with("http://127.0.0.1:") {
@@ -456,6 +463,14 @@ fn is_heyroute_endpoint(endpoint: &str) -> bool {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_hand_written_config_may_leave_fields_out() {
+        let cfg: HeyDiveConfig = serde_json::from_str(r#"{"endpoint":"https://gateway.example.com"}"#).unwrap();
+        assert_eq!(cfg.endpoint, "https://gateway.example.com");
+        let cfg: HeyDiveConfig = serde_json::from_str(r#"{"voice":"cedar"}"#).unwrap();
+        assert_eq!((cfg.endpoint.as_str(), cfg.voice.as_str()), (DEFAULT_ENDPOINT, "cedar"));
+    }
 
     #[test]
     fn a_signed_in_key_only_goes_to_heyroute() {
