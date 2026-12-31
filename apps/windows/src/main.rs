@@ -7,6 +7,7 @@ pub mod config;
 pub mod dictation;
 pub mod input;
 pub mod logger;
+pub mod login;
 pub mod overlay;
 pub mod path_mux;
 pub mod playout;

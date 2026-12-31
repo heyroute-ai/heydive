@@ -3,8 +3,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.7.0";
 pub const DEFAULT_ENDPOINT: &str = "https://cn.heydive.work";
+/// The site whose account signs in.
+pub const DEFAULT_SITE: &str = "https://heyroute.cn";
 pub const DEFAULT_PROVIDER: &str = "heyroute-realtime-v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +85,9 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeyDiveConfig {
+    #[serde(default = "default_endpoint")]
     pub endpoint: String,
+    #[serde(default)]
     pub provider: String,
     #[serde(default)]
     pub mode: SessionMode,
@@ -93,6 +97,17 @@ pub struct HeyDiveConfig {
     pub captions_enabled: bool,
     #[serde(default = "default_true")]
     pub global_hotkey_enabled: bool,
+    /// Only written to config.json by hand, for local development.
+    #[serde(default = "default_site", skip_serializing_if = "is_default_site")]
+    pub site: String,
+}
+
+fn default_site() -> String {
+    DEFAULT_SITE.to_string()
+}
+
+fn is_default_site(site: &String) -> bool {
+    site == DEFAULT_SITE
 }
 
 impl Default for HeyDiveConfig {
@@ -104,6 +119,7 @@ impl Default for HeyDiveConfig {
             voice: default_voice(),
             captions_enabled: false,
             global_hotkey_enabled: true,
+            site: default_site(),
         }
     }
 }
@@ -297,11 +313,22 @@ pub fn load_config() -> HeyDiveConfig {
     cfg
 }
 
+fn default_endpoint() -> String {
+    DEFAULT_ENDPOINT.to_string()
+}
+
 fn load_disk_config() -> HeyDiveConfig {
     let primary = config_dir().join("config.json");
     if let Ok(raw) = fs::read_to_string(&primary) {
-        if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(&raw) {
+        // Notepad may have saved it with a byte order mark.
+        if let Ok(mut cfg) = serde_json::from_str::<HeyDiveConfig>(raw.trim_start_matches('\u{feff}')) {
             cfg.endpoint = normalize_endpoint(&cfg.endpoint);
+            let site = cfg.site.trim().trim_end_matches('/');
+            cfg.site = if site.starts_with("https://") || site.starts_with("http://127.0.0.1:") {
+                site.to_string()
+            } else {
+                default_site()
+            };
             if cfg.provider.trim().is_empty() {
                 cfg.provider = DEFAULT_PROVIDER.to_string();
             }
@@ -319,6 +346,7 @@ fn load_disk_config() -> HeyDiveConfig {
                         voice: default_voice(),
                         captions_enabled: false,
                         global_hotkey_enabled: true,
+                        site: default_site(),
                     };
                 }
             }
@@ -414,10 +442,45 @@ pub fn save_credentials(endpoint: Option<&str>, api_key: &str) -> std::io::Resul
     Ok(())
 }
 
+/// Stores a key issued by the browser sign-in. A key must not be sent to a gateway that did not issue it,
+/// so an address outside HeyRoute goes back to the default one.
+pub fn save_signed_in_key(key: &str) -> std::io::Result<()> {
+    let endpoint = load_disk_config().endpoint;
+    save_credentials((!is_heyroute_endpoint(&endpoint)).then_some(DEFAULT_ENDPOINT), key)
+}
+
+fn is_heyroute_endpoint(endpoint: &str) -> bool {
+    let host = endpoint.split_once("://").map_or(endpoint, |(_, rest)| rest);
+    let host = host.split(['/', ':']).next().unwrap_or_default().to_ascii_lowercase();
+    DOMESTIC_SIGNALING_POOL.contains(&endpoint)
+        || ["127.0.0.1", "localhost"].contains(&host.as_str())
+        || ["heyroute.cn", "heyroute.net", "heyroute.ai"]
+            .iter()
+            .any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_hand_written_config_may_leave_fields_out() {
+        let cfg: HeyDiveConfig = serde_json::from_str(r#"{"endpoint":"https://gateway.example.com"}"#).unwrap();
+        assert_eq!(cfg.endpoint, "https://gateway.example.com");
+        let cfg: HeyDiveConfig = serde_json::from_str(r#"{"voice":"cedar"}"#).unwrap();
+        assert_eq!((cfg.endpoint.as_str(), cfg.voice.as_str()), (DEFAULT_ENDPOINT, "cedar"));
+    }
+
+    #[test]
+    fn a_signed_in_key_only_goes_to_heyroute() {
+        for good in ["https://cn.heydive.work", "https://heyroute.cn", "https://api.heyroute.net", "http://127.0.0.1:3100"] {
+            assert!(is_heyroute_endpoint(good), "{good}");
+        }
+        for bad in ["https://gateway.example.com", "https://notheyroute.cn", "https://heyroute.cn.example.com", "https://user@example.com"] {
+            assert!(!is_heyroute_endpoint(bad), "{bad}");
+        }
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

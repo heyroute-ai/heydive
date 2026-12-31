@@ -823,6 +823,7 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
                         let msg = err.localizedDescription
                         if msg.contains("401") {
                             self.showTemporaryStatus("密钥无效", duration: 1.8)
+                            self.wizardWindow.present(forceEditCredentials: true)
                         } else if msg.contains("402") || msg.contains("403") {
                             self.showTemporaryStatus("余额不足", duration: 1.8)
                         } else if msg.contains("404") {
@@ -1539,6 +1540,11 @@ public final class HeyDiveAppDelegate: NSObject, NSApplicationDelegate {
             Task { await capturer.stopCapture() }
             resetSessionUIState()
             showTemporaryStatus(short, duration: 2.6)
+            // With the brackets: a request id in another error may contain the same digits.
+            if msg.contains("(401)") {
+                // The key was deleted on the site, or never worked.
+                wizardWindow.present(connectAfterFinish: true, forceEditCredentials: true)
+            }
         case let .commands(updates, cancelledIds, vw, vh, baseUs):
             if !cancelledIds.isEmpty {
                 let ids = Set(cancelledIds)

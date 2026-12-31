@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::login::{self, BrowserLogin};
 use crate::update::{self, Prepared};
 
 pub const CAPSULE_CLASS_NAME: &str = "HeyDiveCapsuleWindow";
@@ -63,6 +64,7 @@ mod win32_capsule {
         RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, HOT_KEY_MODIFIERS,
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_OEM_PERIOD,
     };
+    use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
@@ -73,7 +75,7 @@ mod win32_capsule {
         GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDOK, MB_ICONINFORMATION, MB_OKCANCEL,
         MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
         MF_UNCHECKED, MSG, PBT_APMSUSPEND, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, WINDOW_DISPLAY_AFFINITY,
         WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENDSESSION,
         WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -111,6 +113,7 @@ mod win32_capsule {
     const MENU_QUIT: usize = 1007;
     const MENU_ABOUT: usize = 1008;
     const MENU_UPDATE: usize = 1012;
+    const MENU_LOGIN: usize = 1013;
     const MENU_VOICE_BASE: usize = 1100;
     const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
@@ -150,6 +153,14 @@ mod win32_capsule {
         next_check: Option<Instant>,
         start_now_at: Option<Instant>,
         confirm_at: Option<Instant>,
+    }
+
+    #[derive(Default)]
+    struct LoginState {
+        /// The page of the sign-in under way, and the task that waits for its answer.
+        waiting: Option<(String, tokio::task::AbortHandle)>,
+        result: Arc<Mutex<Option<login::Outcome>>>,
+        connect_after: bool,
     }
 
     struct CapsuleState {
@@ -205,6 +216,7 @@ mod win32_capsule {
         last_courtesy_toast_at: Option<Instant>,
         drawer_visible: bool,
         update: UpdateState,
+        login: LoginState,
 
         // Pointer drag / hover
         hover_zone: HitZone,
@@ -847,7 +859,7 @@ mod win32_capsule {
 
             let api_key = config::load_api_key();
             if api_key.is_empty() {
-                self.show_key_card(false);
+                self.start_login(false);
                 return;
             }
 
@@ -1007,6 +1019,81 @@ mod win32_capsule {
             self.show_toast("请先连接", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 1400);
         }
 
+        /// Opens the sign-in page. While one is waiting for an answer, opens that same page again.
+        fn start_login(&mut self, connect_after: bool) {
+            let blue = OverlayColor::rgba(0.35, 0.82, 0.98, 1.0);
+            let red = OverlayColor::rgba(0.96, 0.28, 0.26, 1.0);
+            if self.login.waiting.is_none() {
+                let site = config::load_config().site;
+                let device = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".to_string());
+                match self.rt.block_on(BrowserLogin::new(&site, &device)) {
+                    Ok(login) => {
+                        let url = login.url.clone();
+                        let result = Arc::clone(&self.login.result);
+                        let task = self.rt.spawn(async move {
+                            let outcome = login.wait().await;
+                            if let Ok(mut slot) = result.lock() {
+                                *slot = Some(outcome);
+                            }
+                        });
+                        self.login.waiting = Some((url, task.abort_handle()));
+                    }
+                    Err(error) => {
+                        logger::error("login.listen_failed", &[("error", &error)]);
+                        self.show_toast("登录失败，请重试", red, 2400);
+                        return;
+                    }
+                }
+            }
+            self.login.connect_after = connect_after;
+            if self.login.waiting.as_ref().is_some_and(|(url, _)| !open_in_browser(url)) {
+                logger::error("login.browser_failed", &[]);
+                self.show_toast("请手动填写 Key", red, 4000);
+                return;
+            }
+            logger::info("login.browser_opened", &[]);
+            self.show_toast("请在浏览器里确认", blue, 6000);
+        }
+
+        fn stop_login(&mut self) {
+            if let Some((_, task)) = self.login.waiting.take() {
+                task.abort();
+            }
+            if let Ok(mut slot) = self.login.result.lock() {
+                *slot = None;
+            }
+        }
+
+        fn poll_login(&mut self) {
+            let outcome = self.login.result.lock().ok().and_then(|mut slot| slot.take());
+            let Some(outcome) = outcome else { return };
+            self.login.waiting = None;
+            let red = OverlayColor::rgba(0.96, 0.28, 0.26, 1.0);
+            match outcome {
+                login::Outcome::Success(key) => {
+                    if let Err(e) = config::save_signed_in_key(&key) {
+                        logger::error("config.save_failed", &[("error", &e.to_string())]);
+                        self.show_toast("保存失败", red, 1800);
+                        return;
+                    }
+                    logger::info("login.succeeded", &[]);
+                    self.hide_key_card();
+                    self.show_toast("已登录", OverlayColor::rgba(0.20, 0.88, 0.54, 1.0), 2000);
+                    if self.login.connect_after {
+                        self.start_live_session();
+                    }
+                }
+                login::Outcome::Cancelled => {
+                    logger::info("login.cancelled", &[]);
+                    self.show_toast("已取消登录", OverlayColor::rgba(0.98, 0.75, 0.18, 1.0), 1800);
+                }
+                login::Outcome::Failed(message) => {
+                    logger::error("login.failed", &[("message", &message)]);
+                    self.show_toast(login::short_reason(&message), red, 4000);
+                }
+            }
+        }
+
         fn show_key_card(&mut self, connect_after: bool) {
             self.connect_after_key_save = connect_after;
             let kw = (KEYCARD_W_DIP as f32 * self.dpi_scale).round() as i32;
@@ -1042,6 +1129,7 @@ mod win32_capsule {
                 self.show_toast("保存失败", OverlayColor::rgba(0.96, 0.28, 0.26, 1.0), 1800);
                 return;
             }
+            self.stop_login();
             logger::info("config.credential_saved", &[]);
             self.show_toast("已保存密钥", OverlayColor::rgba(0.20, 0.88, 0.54, 1.0), 1200);
             if self.connect_after_key_save {
@@ -1130,7 +1218,8 @@ mod win32_capsule {
                 let _ = AppendMenuW(menu, MF_STRING, MENU_CLEAR_CANVAS, w!("清空屏幕画板标注"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN_LOGS, w!("查看脱敏日志"));
-                let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG_KEY, w!("配置 API Key…"));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_LOGIN, w!("用浏览器登录…"));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG_KEY, w!("手动填写 API Key…"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 if self.is_connected || self.is_connecting {
                     let _ = AppendMenuW(
@@ -1228,6 +1317,7 @@ mod win32_capsule {
                         }
                         let _ = Command::new("notepad.exe").arg(&log_path).spawn();
                     }
+                    MENU_LOGIN => self.start_login(false),
                     MENU_CONFIG_KEY => {
                         self.show_key_card(false);
                     }
@@ -1409,7 +1499,7 @@ mod win32_capsule {
                 return;
             }
             if !config::has_credential() {
-                self.show_key_card(true);
+                self.start_login(true);
                 return;
             }
             self.start_live_session();
@@ -1426,7 +1516,7 @@ mod win32_capsule {
             }
             let api_key = config::load_api_key();
             if api_key.is_empty() {
-                self.show_key_card(true);
+                self.start_login(true);
                 return;
             }
             let cfg = config::load_config();
@@ -1880,13 +1970,13 @@ mod win32_capsule {
         }
     }
 
-    fn open_in_browser(url: &str) {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+    /// Not `cmd /C start`: it would cut the address at the first `&`.
+    fn open_in_browser(url: &str) -> bool {
+        let url = to_wide(url);
+        // Values up to 32 are error codes.
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
+        }
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -2108,6 +2198,7 @@ mod win32_capsule {
                 last_courtesy_toast_at: None,
                 drawer_visible: false,
                 update: UpdateState { on_exit: Arc::clone(&update_on_exit), ..Default::default() },
+                login: LoginState::default(),
                 hover_zone: HitZone::Drag,
                 dragging: false,
                 drag_cursor_start: POINT::default(),
@@ -2395,6 +2486,7 @@ mod win32_capsule {
             match msg {
                 WM_TIMER => {
                     st.poll_update();
+                    st.poll_login();
                     st.render();
                     return LRESULT(0);
                 }

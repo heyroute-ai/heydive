@@ -56,6 +56,8 @@ Requirements: macOS 14.0+ (Apple Silicon or Intel) with Xcode Command Line Tools
 open /Applications/HeyDive.app
 ```
 
+The first time you connect, HeyDive opens your browser to sign in. Approve once and it stores an API key that works only for HeyDive; delete that key on the site to sign this computer out.
+
 To pre-configure your gateway endpoint and API key without echoing secrets in terminal logs, write your key directly to `~/.config/heydive/credential.key` with `chmod 600` and set `{"endpoint": "https://heyroute.ai"}` in `~/.config/heydive/config.json`.
 
 ## Quick Start (Windows)
